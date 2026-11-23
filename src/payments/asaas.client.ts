@@ -3,6 +3,7 @@ import { timingSafeEqual } from 'crypto';
 import { EnvironmentService } from '../infrastructure/environment/environment.service';
 
 const PIX_QR_EXPIRATION_SECONDS = 900;
+const REQUEST_TIMEOUT_MS = 10000;
 
 export class AsaasRequestError extends Error {
   constructor(
@@ -40,7 +41,7 @@ export class AsaasClient {
     amountCents: number;
     description: string;
   }): Promise<StaticPixQr> {
-    const response = await this.request<StaticPixQr>(
+    const response = await this.requestJson<StaticPixQr>(
       'POST',
       '/v3/pix/qrCodes/static',
       {
@@ -61,13 +62,16 @@ export class AsaasClient {
   }
 
   async deleteStaticPixQr(id: string): Promise<void> {
-    await this.request('DELETE', `/v3/pix/qrCodes/static/${id}`);
+    await this.request(
+      'DELETE',
+      `/v3/pix/qrCodes/static/${encodeURIComponent(id)}`,
+    );
   }
 
   async getPayment(id: string): Promise<AsaasPayment> {
-    const response = await this.request<
+    const response = await this.requestJson<
       Omit<AsaasPayment, 'pixQrCodeId'> & { pixQrCodeId?: string | null }
-    >('GET', `/v3/payments/${id}`);
+    >('GET', `/v3/payments/${encodeURIComponent(id)}`);
     return {
       id: response.id,
       value: response.value,
@@ -77,7 +81,7 @@ export class AsaasClient {
   }
 
   async refundPayment(id: string): Promise<void> {
-    await this.request('POST', `/v3/payments/${id}/refund`);
+    await this.request('POST', `/v3/payments/${encodeURIComponent(id)}/refund`);
   }
 
   isValidWebhookToken(token: string | undefined): boolean {
@@ -93,11 +97,20 @@ export class AsaasClient {
     );
   }
 
-  private async request<T>(
+  private async requestJson<T>(
     method: string,
     path: string,
     body?: unknown,
   ): Promise<T> {
+    const response = await this.request(method, path, body);
+    return (await response.json()) as T;
+  }
+
+  private async request(
+    method: string,
+    path: string,
+    body?: unknown,
+  ): Promise<Response> {
     const baseUrl = this.environmentService.getOrThrow('ASAAS_API_URL');
     const response = await fetch(`${baseUrl}${path}`, {
       method,
@@ -106,6 +119,7 @@ export class AsaasClient {
         'content-type': 'application/json',
       },
       body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
 
     if (!response.ok) {
@@ -114,7 +128,7 @@ export class AsaasClient {
         await this.errorMessage(method, path, response),
       );
     }
-    return (await response.json()) as T;
+    return response;
   }
 
   private async errorMessage(

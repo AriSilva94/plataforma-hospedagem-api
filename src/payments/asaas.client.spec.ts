@@ -65,7 +65,7 @@ describe('AsaasClient', () => {
   });
 
   it('deletes a static pix qr', async () => {
-    fetchMock.mockResolvedValue(jsonResponse(200, { deleted: true }));
+    fetchMock.mockResolvedValue(new Response(null, { status: 204 }));
 
     await client.deleteStaticPixQr('qr-1');
 
@@ -104,8 +104,8 @@ describe('AsaasClient', () => {
     });
   });
 
-  it('refunds a payment without body', async () => {
-    fetchMock.mockResolvedValue(jsonResponse(200, {}));
+  it('refunds a payment without body and tolerates an empty response', async () => {
+    fetchMock.mockResolvedValue(new Response(null, { status: 204 }));
 
     await client.refundPayment('pay_1');
 
@@ -113,6 +113,21 @@ describe('AsaasClient', () => {
     expect(url).toBe('https://api-sandbox.asaas.com/v3/payments/pay_1/refund');
     expect(init.method).toBe('POST');
     expect(init.body).toBeUndefined();
+  });
+
+  it('passes an abort signal to fetch', async () => {
+    fetchMock.mockResolvedValue(new Response(null, { status: 204 }));
+
+    await client.refundPayment('pay_1');
+
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(init.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it('propagates fetch failures such as timeouts', async () => {
+    fetchMock.mockRejectedValue(new DOMException('timeout', 'TimeoutError'));
+
+    await expect(client.refundPayment('pay_1')).rejects.toThrow('timeout');
   });
 
   it('throws AsaasRequestError with status and description on http errors', async () => {
