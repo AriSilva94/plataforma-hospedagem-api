@@ -150,6 +150,23 @@ export class TestAccounts {
 
   async removeAll(): Promise<void> {
     const prisma = this.app.get(PrismaService);
+    const reservations = {
+      OR: [
+        { guestProfile: { userId: { in: this.userIds } } },
+        {
+          room: {
+            property: { ownerProfile: { userId: { in: this.userIds } } },
+          },
+        },
+      ],
+    };
+    await prisma.notification.deleteMany({
+      where: {
+        OR: [{ userId: { in: this.userIds } }, { reservation: reservations }],
+      },
+    });
+    await prisma.payment.deleteMany({ where: { reservation: reservations } });
+    await prisma.reservation.deleteMany({ where: reservations });
     await prisma.property.deleteMany({
       where: { ownerProfile: { userId: { in: this.userIds } } },
     });
