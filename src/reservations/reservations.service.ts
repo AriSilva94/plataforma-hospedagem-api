@@ -1,0 +1,352 @@
+import {
+  BadGatewayException,
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  HttpException,
+  HttpStatus,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
+import {
+  DAY_IN_MS,
+  isValidIsoDate,
+  toDbDate,
+  todayInSaoPaulo,
+} from '../availability/availability-rules';
+import {
+  GenderIdentity,
+  Prisma,
+  ReservationActor,
+  ReservationStatus,
+} from '../generated/prisma/client';
+import { PrismaService } from '../infrastructure/prisma/prisma.service';
+import { MediaService } from '../media/media.service';
+import { AsaasClient, StaticPixQr } from '../payments/asaas.client';
+import { listedRoomWhere } from '../properties/public-listing';
+import {
+  hasListingPersonalData,
+  listingPersonalDataSelect,
+} from '../users/personal-data';
+import { CreateReservationDto } from './dto/create-reservation.dto';
+import {
+  reservationSelect,
+  toReservationResponse,
+} from './reservation-response';
+import {
+  HOLDING_STATUSES,
+  MAX_EXPIRED_HOLDS_PER_DAY,
+  StayRejection,
+  holdExpiresAt,
+  nightsBetween,
+  stayRejection,
+} from './reservation-rules';
+
+type Client = Prisma.TransactionClient;
+type Guest = { id: string; genderIdentity: GenderIdentity | null };
+
+const MAX_INT = 2147483647;
+const QR_DESCRIPTION_MAX_LENGTH = 100;
+
+const toIsoDate = (value: Date): string => value.toISOString().slice(0, 10);
+
+const stayRejectionErrors: Record<StayRejection, () => HttpException> = {
+  INVALID_PERIOD: () =>
+    new BadRequestException('A data de saída deve ser depois da entrada.'),
+  OUTSIDE_WINDOW: () =>
+    new BadRequestException('Datas fora do período permitido.'),
+  BLOCKED: () =>
+    new ConflictException('Há dias indisponíveis no período escolhido.'),
+  OCCUPIED: () => new ConflictException('Essas datas já estão reservadas.'),
+};
+
+export const isReservationOverlapError = (error: unknown): boolean =>
+  error instanceof Error && error.message.includes('reservations_no_overlap');
+
+@Injectable()
+export class ReservationsService {
+  private readonly logger = new Logger(ReservationsService.name);
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly mediaService: MediaService,
+    private readonly asaas: AsaasClient,
+  ) {}
+
+  async create(userId: string, dto: CreateReservationDto) {
+    if (!isValidIsoDate(dto.checkIn) || !isValidIsoDate(dto.checkOut)) {
+      throw new BadRequestException('Data inválida.');
+    }
+    const guest = await this.assertGuestCanReserve(userId);
+
+    let reservation: { id: string; totalCents: number; roomTitle: string };
+    try {
+      reservation = await this.prisma.$transaction((transaction) =>
+        this.hold(transaction, userId, guest, dto),
+      );
+    } catch (error) {
+      if (isReservationOverlapError(error)) {
+        throw new ConflictException('Essas datas acabaram de ser reservadas.');
+      }
+      throw error;
+    }
+
+    let qr: StaticPixQr;
+    try {
+      qr = await this.asaas.createStaticPixQr({
+        reservationId: reservation.id,
+        amountCents: reservation.totalCents,
+        description:
+          `Reserva ${reservation.roomTitle} ${dto.checkIn} a ${dto.checkOut}`.slice(
+            0,
+            QR_DESCRIPTION_MAX_LENGTH,
+          ),
+      });
+    } catch (error) {
+      this.logger.error(
+        `Falha ao gerar o PIX da reserva ${reservation.id}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      await this.prisma.reservation.update({
+        where: { id: reservation.id },
+        data: {
+          status: ReservationStatus.CANCELLED,
+          cancelledBy: ReservationActor.SYSTEM,
+          cancelledAt: new Date(),
+          cancelReason: 'Falha ao gerar o pagamento.',
+        },
+      });
+      throw new BadGatewayException(
+        'Não foi possível gerar o pagamento. Tente novamente.',
+      );
+    }
+    const row = await this.prisma.reservation.update({
+      where: { id: reservation.id },
+      data: {
+        pixQrCodeId: qr.id,
+        pixPayload: qr.payload,
+        pixEncodedImage: qr.encodedImage,
+      },
+      select: reservationSelect,
+    });
+    return toReservationResponse(this.mediaService, row, userId);
+  }
+
+  async list(userId: string) {
+    const rows = await this.prisma.reservation.findMany({
+      where: { guestProfile: { userId } },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      select: reservationSelect,
+    });
+    return {
+      items: rows.map((row) =>
+        toReservationResponse(this.mediaService, row, userId),
+      ),
+    };
+  }
+
+  async get(userId: string, id: string) {
+    const row = await this.prisma.reservation.findFirst({
+      where: {
+        id,
+        OR: [
+          { guestProfile: { userId } },
+          { room: { property: { ownerProfile: { userId } } } },
+        ],
+      },
+      select: reservationSelect,
+    });
+    if (!row) {
+      throw new NotFoundException('Reserva não encontrada.');
+    }
+    return toReservationResponse(this.mediaService, row, userId);
+  }
+
+  occupiedNights(
+    roomId: string,
+    from: string,
+    to: string,
+    client: Client = this.prisma,
+  ): Promise<Set<string>> {
+    return this.nightsWithStatus(client, roomId, from, to, HOLDING_STATUSES);
+  }
+
+  heldNights(
+    roomId: string,
+    from: string,
+    to: string,
+    client: Client = this.prisma,
+  ): Promise<Set<string>> {
+    return this.nightsWithStatus(client, roomId, from, to, [
+      ReservationStatus.AWAITING_PAYMENT,
+    ]);
+  }
+
+  private async nightsWithStatus(
+    client: Client,
+    roomId: string,
+    from: string,
+    to: string,
+    statuses: ReservationStatus[],
+  ): Promise<Set<string>> {
+    const reservations = await client.reservation.findMany({
+      where: {
+        roomId,
+        status: { in: statuses },
+        checkIn: { lt: toDbDate(to) },
+        checkOut: { gt: toDbDate(from) },
+      },
+      select: { checkIn: true, checkOut: true },
+    });
+    return new Set(
+      reservations
+        .flatMap(({ checkIn, checkOut }) =>
+          nightsBetween(toIsoDate(checkIn), toIsoDate(checkOut)),
+        )
+        .filter((night) => night >= from && night < to),
+    );
+  }
+
+  private async assertGuestCanReserve(userId: string): Promise<Guest> {
+    const user = await this.prisma.user.findUniqueOrThrow({
+      where: { id: userId },
+      select: {
+        emailVerifiedAt: true,
+        guestProfile: { select: { id: true, genderIdentity: true } },
+        ...listingPersonalDataSelect,
+      },
+    });
+    if (!user.guestProfile) {
+      throw new ForbiddenException(
+        'Adicione o perfil de hóspede para reservar.',
+      );
+    }
+    if (!user.emailVerifiedAt) {
+      throw new ForbiddenException('Confirme seu e-mail para reservar.');
+    }
+    if (!hasListingPersonalData(user)) {
+      throw new ForbiddenException(
+        'Preencha telefone, data de nascimento, cidade e estado no seu perfil para reservar.',
+      );
+    }
+    return user.guestProfile;
+  }
+
+  private async hold(
+    transaction: Client,
+    userId: string,
+    guest: Guest,
+    dto: CreateReservationDto,
+  ) {
+    await transaction.$queryRaw`
+      SELECT id FROM guest_profiles WHERE id = ${guest.id}::uuid FOR UPDATE`;
+
+    const room = await transaction.room.findFirst({
+      where: { id: dto.roomId, ...listedRoomWhere },
+      select: {
+        title: true,
+        priceCents: true,
+        capacity: true,
+        acceptedAudiences: true,
+        blockedWeekdays: true,
+        blockedDates: {
+          where: {
+            date: { gte: toDbDate(dto.checkIn), lte: toDbDate(dto.checkOut) },
+          },
+          select: { date: true },
+        },
+        property: { select: { ownerProfile: { select: { userId: true } } } },
+      },
+    });
+    if (!room) {
+      throw new NotFoundException('Quarto não encontrado.');
+    }
+    if (room.property.ownerProfile.userId === userId) {
+      throw new ForbiddenException(
+        'Você não pode reservar um quarto do seu próprio imóvel.',
+      );
+    }
+    if (!guest.genderIdentity) {
+      throw new ForbiddenException(
+        'Informe seu público no perfil de hóspede para reservar.',
+      );
+    }
+    if (!room.acceptedAudiences.includes(guest.genderIdentity)) {
+      throw new ForbiddenException(
+        'Este quarto não aceita o público do seu perfil.',
+      );
+    }
+    if (dto.guests > room.capacity) {
+      throw new BadRequestException(
+        `Este quarto comporta no máximo ${room.capacity} hóspede(s).`,
+      );
+    }
+
+    const rejection = stayRejection({
+      checkIn: dto.checkIn,
+      checkOut: dto.checkOut,
+      today: todayInSaoPaulo(),
+      availability: {
+        blockedWeekdays: room.blockedWeekdays,
+        blockedDates: room.blockedDates.map(({ date }) => toIsoDate(date)),
+      },
+      occupiedNights: await this.occupiedNights(
+        dto.roomId,
+        dto.checkIn,
+        dto.checkOut,
+        transaction,
+      ),
+    });
+    if (rejection) {
+      throw stayRejectionErrors[rejection]();
+    }
+
+    const pendingHolds = await transaction.reservation.count({
+      where: {
+        guestProfileId: guest.id,
+        status: ReservationStatus.AWAITING_PAYMENT,
+      },
+    });
+    if (pendingHolds > 0) {
+      throw new ConflictException(
+        'Você já tem uma reserva aguardando pagamento. Pague ou cancele antes de fazer outra.',
+      );
+    }
+    const now = new Date();
+    const recentExpired = await transaction.reservation.count({
+      where: {
+        guestProfileId: guest.id,
+        status: ReservationStatus.EXPIRED,
+        createdAt: { gte: new Date(now.getTime() - DAY_IN_MS) },
+      },
+    });
+    if (recentExpired >= MAX_EXPIRED_HOLDS_PER_DAY) {
+      throw new HttpException(
+        'Muitas reservas expiradas nas últimas 24 horas. Tente novamente mais tarde.',
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+
+    const nights = nightsBetween(dto.checkIn, dto.checkOut).length;
+    const totalCents = room.priceCents * nights;
+    if (totalCents > MAX_INT) {
+      throw new BadRequestException('Valor da reserva acima do permitido.');
+    }
+
+    const created = await transaction.reservation.create({
+      data: {
+        roomId: dto.roomId,
+        guestProfileId: guest.id,
+        status: ReservationStatus.AWAITING_PAYMENT,
+        checkIn: toDbDate(dto.checkIn),
+        checkOut: toDbDate(dto.checkOut),
+        guests: dto.guests,
+        nightlyPriceCents: room.priceCents,
+        totalCents,
+        holdExpiresAt: holdExpiresAt(now),
+      },
+      select: { id: true },
+    });
+    return { id: created.id, totalCents, roomTitle: room.title };
+  }
+}

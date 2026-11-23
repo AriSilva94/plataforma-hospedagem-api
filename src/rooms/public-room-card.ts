@@ -1,7 +1,7 @@
 import { Prisma, RoomVerificationStatus } from '../generated/prisma/client';
 import { MediaService } from '../media/media.service';
 
-const coverMedia = {
+export const coverMedia = {
   orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
   take: 1,
   select: { type: true, storageKey: true },
