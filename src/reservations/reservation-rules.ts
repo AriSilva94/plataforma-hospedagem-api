@@ -1,7 +1,10 @@
 import {
   availabilityWindowEnd,
+  DAY_IN_MS,
+  fromUtcMs,
   isDateBlocked,
   RoomAvailability,
+  toUtcMs,
 } from '../availability/availability-rules';
 import { ReservationStatus } from '../generated/prisma/client';
 
@@ -18,13 +21,7 @@ export const HOLDING_STATUSES: ReservationStatus[] = [
 export type StayRejection =
   'INVALID_PERIOD' | 'OUTSIDE_WINDOW' | 'BLOCKED' | 'OCCUPIED';
 
-const DAY_IN_MS = 24 * 60 * 60 * 1000;
 const MINUTE_IN_MS = 60 * 1000;
-
-const toUtcMs = (date: string): number => {
-  const [year, month, day] = date.split('-').map(Number);
-  return Date.UTC(year, month - 1, day);
-};
 
 const datesBetween = (
   start: string,
@@ -38,7 +35,7 @@ const datesBetween = (
     includeEnd ? ms <= endMs : ms < endMs;
     ms += DAY_IN_MS
   ) {
-    dates.push(new Date(ms).toISOString().slice(0, 10));
+    dates.push(fromUtcMs(ms));
   }
   return dates;
 };

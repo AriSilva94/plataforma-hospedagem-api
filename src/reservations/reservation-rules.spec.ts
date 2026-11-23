@@ -1,3 +1,4 @@
+import { availabilityWindowEnd } from '../availability/availability-rules';
 import { ReservationStatus } from '../generated/prisma/client';
 import {
   canGuestCancel,
@@ -53,6 +54,20 @@ describe('reservation-rules', () => {
     expect(stayRejection({ ...base, checkOut: '2027-12-02' })).toBe(
       'OUTSIDE_WINDOW',
     );
+  });
+
+  it('accepts checkIn on today', () => {
+    expect(stayRejection({ ...base, checkIn: '2026-12-01' })).toBeNull();
+  });
+
+  it('accepts checkOut on the window end', () => {
+    expect(
+      stayRejection({
+        ...base,
+        checkIn: '2027-11-30',
+        checkOut: availabilityWindowEnd('2026-12-01'),
+      }),
+    ).toBeNull();
   });
 
   it('rejects owner blocks inclusively on checkout day', () => {

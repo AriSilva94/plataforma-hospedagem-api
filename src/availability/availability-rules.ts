@@ -8,14 +8,14 @@ export const AVAILABILITY_WINDOW_MONTHS = 12;
 export const toDbDate = (value: string): Date =>
   new Date(`${value}T00:00:00.000Z`);
 
-const DAY_IN_MS = 24 * 60 * 60 * 1000;
+export const DAY_IN_MS = 24 * 60 * 60 * 1000;
 
-const toUtcMs = (date: string): number => {
+export const toUtcMs = (date: string): number => {
   const [year, month, day] = date.split('-').map(Number);
   return Date.UTC(year, month - 1, day);
 };
 
-const fromUtcMs = (ms: number): string =>
+export const fromUtcMs = (ms: number): string =>
   new Date(ms).toISOString().slice(0, 10);
 
 export const todayInSaoPaulo = (now: Date = new Date()): string =>
