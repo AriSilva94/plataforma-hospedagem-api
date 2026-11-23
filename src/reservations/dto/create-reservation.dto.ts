@@ -1,3 +1,4 @@
+import { MAX_ROOM_CAPACITY } from '../../rooms/room-catalog';
 import { IsInt, IsString, IsUUID, Matches, Max, Min } from 'class-validator';
 
 export class CreateReservationDto {
@@ -14,6 +15,6 @@ export class CreateReservationDto {
 
   @IsInt()
   @Min(1)
-  @Max(20)
+  @Max(MAX_ROOM_CAPACITY)
   guests!: number;
 }

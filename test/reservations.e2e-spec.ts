@@ -145,19 +145,35 @@ describe('Reservas (e2e)', () => {
   });
 
   it('recusa hóspede sem os pré-requisitos', async () => {
-    const withoutGuestProfile = await accounts.create(['OWNER']);
-    await reserve(withoutGuestProfile, day(5), day(6)).expect(403);
-    await reserve(await guest({}, null), day(5), day(6)).expect(403);
-    await reserve(await guest({}, GenderIdentity.MAN), day(5), day(6)).expect(
-      403,
+    const forbidden = async (account: Account, message: string) => {
+      const response = await reserve(account, day(5), day(6));
+      expect(response.status).toBe(403);
+      expect(response.body).toMatchObject({ message });
+    };
+    await forbidden(
+      await accounts.create(['OWNER']),
+      'Adicione o perfil de hóspede para reservar.',
     );
-    await reserve(
+    await forbidden(
+      await guest({}, null),
+      'Informe seu público no perfil de hóspede para reservar.',
+    );
+    await forbidden(
+      await guest({}, GenderIdentity.MAN),
+      'Este quarto não aceita o público do seu perfil.',
+    );
+    await forbidden(
       await guest({ emailVerifiedAt: null }),
-      day(5),
-      day(6),
-    ).expect(403);
-    await reserve(await guest({ phone: null }), day(5), day(6)).expect(403);
-    await reserve(owner, day(5), day(6)).expect(403);
+      'Confirme seu e-mail para reservar.',
+    );
+    await forbidden(
+      await guest({ phone: null }),
+      'Preencha telefone, data de nascimento, cidade e estado no seu perfil para reservar.',
+    );
+    await forbidden(
+      owner,
+      'Você não pode reservar um quarto do seu próprio imóvel.',
+    );
   });
 
   it('recusa período e hóspedes inválidos', async () => {
@@ -236,6 +252,40 @@ describe('Reservas (e2e)', () => {
     });
     expect(stored.cancelledAt).toBeInstanceOf(Date);
     await reserve(await guest(), day(70), day(71)).expect(201);
+  });
+
+  it('cancela a reserva e apaga o QR quando os dados do PIX não são gravados', async () => {
+    const account = await guest();
+    const update = prisma.reservation.update.bind(prisma.reservation);
+    const spy = jest
+      .spyOn(prisma.reservation, 'update')
+      .mockImplementationOnce(() => {
+        throw new Error('Falha simulada ao gravar o PIX');
+      })
+      .mockImplementation(update);
+    try {
+      const response = await reserve(account, day(75), day(76));
+      expect(response.status).toBe(502);
+      expect(response.body).toMatchObject({
+        message: 'Não foi possível gerar o pagamento. Tente novamente.',
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    const stored = await prisma.reservation.findFirstOrThrow({
+      where: { guestProfile: { userId: account.id } },
+    });
+    expect(stored).toMatchObject({
+      status: ReservationStatus.CANCELLED,
+      cancelledBy: ReservationActor.SYSTEM,
+      pixQrCodeId: null,
+    });
+    expect(stored.cancelledAt).toBeInstanceOf(Date);
+    const qr = [...asaas.qrCodes.values()].find(
+      (code) => code.reservationId === stored.id,
+    );
+    expect(asaas.deleted).toContain(qr?.id);
+    await reserve(await guest(), day(75), day(76)).expect(201);
   });
 
   it('aceita só uma de duas reservas simultâneas nas mesmas datas', async () => {

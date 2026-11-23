@@ -61,6 +61,9 @@ const stayRejectionErrors: Record<StayRejection, () => HttpException> = {
   OCCUPIED: () => new ConflictException('Essas datas já estão reservadas.'),
 };
 
+const errorMessage = (error: unknown): string =>
+  error instanceof Error ? error.message : String(error);
+
 export const isReservationOverlapError = (error: unknown): boolean =>
   error instanceof Error && error.message.includes('reservations_no_overlap');
 
@@ -92,7 +95,7 @@ export class ReservationsService {
       throw error;
     }
 
-    let qr: StaticPixQr;
+    let qr: StaticPixQr | undefined;
     try {
       qr = await this.asaas.createStaticPixQr({
         reservationId: reservation.id,
@@ -103,10 +106,23 @@ export class ReservationsService {
             QR_DESCRIPTION_MAX_LENGTH,
           ),
       });
+      const row = await this.prisma.reservation.update({
+        where: { id: reservation.id },
+        data: {
+          pixQrCodeId: qr.id,
+          pixPayload: qr.payload,
+          pixEncodedImage: qr.encodedImage,
+        },
+        select: reservationSelect,
+      });
+      return toReservationResponse(this.mediaService, row, userId);
     } catch (error) {
       this.logger.error(
-        `Falha ao gerar o PIX da reserva ${reservation.id}: ${error instanceof Error ? error.message : String(error)}`,
+        `Falha ao gerar o PIX da reserva ${reservation.id}: ${errorMessage(error)}`,
       );
+      if (qr) {
+        await this.deleteQrQuietly(reservation.id, qr.id);
+      }
       await this.prisma.reservation.update({
         where: { id: reservation.id },
         data: {
@@ -120,16 +136,16 @@ export class ReservationsService {
         'Não foi possível gerar o pagamento. Tente novamente.',
       );
     }
-    const row = await this.prisma.reservation.update({
-      where: { id: reservation.id },
-      data: {
-        pixQrCodeId: qr.id,
-        pixPayload: qr.payload,
-        pixEncodedImage: qr.encodedImage,
-      },
-      select: reservationSelect,
-    });
-    return toReservationResponse(this.mediaService, row, userId);
+  }
+
+  private async deleteQrQuietly(reservationId: string, qrId: string) {
+    try {
+      await this.asaas.deleteStaticPixQr(qrId);
+    } catch (error) {
+      this.logger.error(
+        `Falha ao apagar o QR PIX da reserva ${reservationId}: ${errorMessage(error)}`,
+      );
+    }
   }
 
   async list(userId: string) {
