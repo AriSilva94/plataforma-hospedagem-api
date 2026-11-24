@@ -5,8 +5,7 @@ import {
   AsaasRequestError,
   StaticPixQr,
 } from '../../src/payments/asaas.client';
-
-export const FAKE_ASAAS_WEBHOOK_TOKEN = 'fake-asaas-webhook-token';
+import { EnvironmentService } from '../../src/infrastructure/environment/environment.service';
 
 type CreatedQr = StaticPixQr & {
   reservationId: string;
@@ -20,6 +19,9 @@ export class FakeAsaasClient implements Pick<AsaasClient, keyof AsaasClient> {
   readonly refunded: string[] = [];
   readonly payments = new Map<string, AsaasPayment>();
   failQrCreation = false;
+  failGetPayment = false;
+  failRefund = false;
+  private readonly tokenValidator = new AsaasClient(new EnvironmentService());
 
   createStaticPixQr(input: {
     reservationId: string;
@@ -41,6 +43,9 @@ export class FakeAsaasClient implements Pick<AsaasClient, keyof AsaasClient> {
   }
 
   getPayment(id: string): Promise<AsaasPayment> {
+    if (this.failGetPayment) {
+      return Promise.reject(new AsaasRequestError(503, 'Asaas indisponível'));
+    }
     const payment = this.payments.get(id);
     return payment
       ? Promise.resolve(payment)
@@ -48,11 +53,14 @@ export class FakeAsaasClient implements Pick<AsaasClient, keyof AsaasClient> {
   }
 
   refundPayment(id: string): Promise<void> {
+    if (this.failRefund) {
+      return Promise.reject(new AsaasRequestError(400, 'Estorno negado'));
+    }
     this.refunded.push(id);
     return Promise.resolve();
   }
 
   isValidWebhookToken(token: string | undefined): boolean {
-    return token === FAKE_ASAAS_WEBHOOK_TOKEN;
+    return this.tokenValidator.isValidWebhookToken(token);
   }
 }
