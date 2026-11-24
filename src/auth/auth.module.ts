@@ -27,6 +27,6 @@ import { TokenService } from './token.service';
     JwtAuthGuard,
     LoginAttempts,
   ],
-  exports: [JwtAuthGuard, TokenService],
+  exports: [JwtAuthGuard, TokenService, EmailService],
 })
 export class AuthModule {}

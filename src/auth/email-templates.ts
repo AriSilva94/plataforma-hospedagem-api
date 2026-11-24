@@ -33,11 +33,11 @@ function escapeHtml(value: string): string {
     .replace(/'/g, '&#39;');
 }
 
-function heading(text: string): string {
+export function heading(text: string): string {
   return `<h1 class="title" style="margin:0 0 14px;font-family:${font.serif};font-size:30px;line-height:1.15;font-weight:400;letter-spacing:-0.02em;color:${color.white};">${escapeHtml(text)}</h1>`;
 }
 
-function paragraph(html: string, marginBottom = 0): string {
+export function paragraph(html: string, marginBottom = 0): string {
   return `<p style="margin:0 0 ${marginBottom}px;font-family:${font.sans};font-size:16px;line-height:1.6;color:${color.gray};">${html}</p>`;
 }
 
@@ -74,7 +74,7 @@ function fallbackLink(url: string): string {
 <p style="margin:0;font-family:${font.sans};font-size:14px;line-height:1.55;word-break:break-all;">${link(url, url)}</p>`;
 }
 
-function layout(options: {
+export function layout(options: {
   title: string;
   preheader: string;
   content: string;
