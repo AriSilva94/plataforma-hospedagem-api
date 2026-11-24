@@ -7,6 +7,7 @@ import {
   UserStatus,
 } from '../src/generated/prisma/client';
 import { PrismaService } from '../src/infrastructure/prisma/prisma.service';
+import { NotificationAudience } from '../src/notifications/notification-audience';
 import { NotificationsService } from '../src/notifications/notifications.service';
 import {
   TestAccounts,
@@ -18,7 +19,13 @@ import {
 type SentMail = { to: string; subject: string; text: string; html: string };
 type ListBody = {
   unread: number;
-  items: { id: string; type: string; message: string; readAt: string | null }[];
+  items: {
+    id: string;
+    type: string;
+    message: string;
+    readAt: string | null;
+    audience: string;
+  }[];
 };
 
 const { sentMail } = jest.requireMock<{ sentMail: SentMail[] }>('nodemailer');
@@ -28,6 +35,7 @@ describe('Notificações (e2e)', () => {
   let prisma: PrismaService;
   let notifications: NotificationsService;
   let accounts: TestAccounts;
+  let owner: { id: string; email: string; cookie: string };
   let guest: { id: string; email: string; cookie: string };
   let other: { id: string; email: string; cookie: string };
   let reservationId: string;
@@ -40,7 +48,7 @@ describe('Notificações (e2e)', () => {
 
   beforeEach(async () => {
     sentMail.length = 0;
-    const owner = await accounts.create(['OWNER']);
+    owner = await accounts.create(['OWNER']);
     guest = await accounts.create(['GUEST']);
     other = await accounts.create(['GUEST']);
     const { roomId } = await publishProperty(app, owner.cookie, {
@@ -94,6 +102,32 @@ describe('Notificações (e2e)', () => {
     expect(body.unread).toBe(1);
     expect(body.items[0].message).toBe(
       'Reserva confirmada: Suíte Azul, 10/01 a 12/01.',
+    );
+  });
+
+  it.each([
+    [NotificationType.RESERVATION_RECEIVED, NotificationAudience.OWNER],
+    [NotificationType.RESERVATION_CONFIRMED, NotificationAudience.GUEST],
+    [NotificationType.RESERVATION_EXPIRED, NotificationAudience.GUEST],
+    [NotificationType.PAYMENT_REFUNDED, NotificationAudience.GUEST],
+  ])('classifica %s como %s', async (type, audience) => {
+    const recipient = audience === NotificationAudience.OWNER ? owner : guest;
+    await notify(recipient.id, type);
+
+    const body = await list(recipient.cookie);
+
+    expect(body.items[0].audience).toBe(audience);
+  });
+
+  it('classifica o cancelamento pelo destinatário da reserva', async () => {
+    await notify(guest.id, NotificationType.RESERVATION_CANCELLED);
+    await notify(owner.id, NotificationType.RESERVATION_CANCELLED);
+
+    expect((await list(guest.cookie)).items[0].audience).toBe(
+      NotificationAudience.GUEST,
+    );
+    expect((await list(owner.cookie)).items[0].audience).toBe(
+      NotificationAudience.OWNER,
     );
   });
 

@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { NotificationType, Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../infrastructure/prisma/prisma.service';
+import { notificationAudience } from './notification-audience';
 import { notificationMessage } from './notification-emails';
 import { NotificationsQueue } from './notifications-queue';
 
@@ -41,6 +42,7 @@ export class NotificationsService {
             select: {
               checkIn: true,
               checkOut: true,
+              guestProfile: { select: { userId: true } },
               room: { select: { title: true } },
             },
           },
@@ -55,6 +57,11 @@ export class NotificationsService {
         type: notification.type,
         reservationId: notification.reservationId,
         readAt: notification.readAt,
+        audience: notificationAudience(
+          notification.type,
+          userId,
+          reservation?.guestProfile.userId,
+        ),
         createdAt: notification.createdAt,
         message: notificationMessage(notification.type, {
           roomTitle: reservation?.room.title ?? '',
