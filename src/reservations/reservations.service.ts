@@ -33,13 +33,18 @@ import {
 } from '../users/personal-data';
 import { CreateReservationDto } from './dto/create-reservation.dto';
 import {
+  ownerReservationSelect,
   reservationSelect,
+  toOwnerReservationResponse,
   toReservationResponse,
 } from './reservation-response';
 import {
   HOLDING_STATUSES,
+  RESERVED_STATUSES,
   MAX_EXPIRED_HOLDS_PER_DAY,
   StayRejection,
+  canGuestCancel,
+  canOwnerCancel,
   holdExpiresAt,
   holdReleaseCutoff,
   nightsBetween,
@@ -52,6 +57,7 @@ type Guest = { id: string; genderIdentity: GenderIdentity | null };
 const MAX_INT = 2147483647;
 const QR_DESCRIPTION_MAX_LENGTH = 100;
 const MAINTENANCE_BATCH_SIZE = 100;
+const OWNER_LIST_LIMIT = 200;
 
 const toIsoDate = (value: Date): string => value.toISOString().slice(0, 10);
 
@@ -64,6 +70,9 @@ const stayRejectionErrors: Record<StayRejection, () => HttpException> = {
     new ConflictException('Há dias indisponíveis no período escolhido.'),
   OCCUPIED: () => new ConflictException('Essas datas já estão reservadas.'),
 };
+
+const notCancellable = () =>
+  new ConflictException('Esta reserva não pode mais ser cancelada.');
 
 const errorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
@@ -288,6 +297,121 @@ export class ReservationsService {
     return toReservationResponse(this.mediaService, row, userId);
   }
 
+  async listForOwner(userId: string, status?: ReservationStatus) {
+    const rows = await this.prisma.reservation.findMany({
+      where: { room: { property: { ownerProfile: { userId } } }, status },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      take: OWNER_LIST_LIMIT,
+      select: ownerReservationSelect,
+    });
+    return {
+      items: rows.map((row) =>
+        toOwnerReservationResponse(this.mediaService, row),
+      ),
+    };
+  }
+
+  async cancelAsGuest(userId: string, id: string, reason?: string) {
+    const reservation = await this.prisma.reservation.findFirst({
+      where: { id, guestProfile: { userId } },
+      select: {
+        status: true,
+        pixQrCodeId: true,
+        room: {
+          select: {
+            property: {
+              select: { ownerProfile: { select: { userId: true } } },
+            },
+          },
+        },
+      },
+    });
+    if (!reservation) {
+      throw new NotFoundException('Reserva não encontrada.');
+    }
+    if (!canGuestCancel(reservation.status)) {
+      throw notCancellable();
+    }
+    const awaitingPayment =
+      reservation.status === ReservationStatus.AWAITING_PAYMENT;
+    if (awaitingPayment && reservation.pixQrCodeId) {
+      await this.deleteQrQuietly(id, reservation.pixQrCodeId);
+    }
+    await this.cancel({
+      id,
+      expectedStatus: reservation.status,
+      cancelledBy: ReservationActor.GUEST,
+      reason,
+      notifyUserId: awaitingPayment
+        ? undefined
+        : reservation.room.property.ownerProfile.userId,
+    });
+    return this.get(userId, id);
+  }
+
+  async cancelAsOwner(userId: string, id: string, reason: string) {
+    const reservation = await this.prisma.reservation.findFirst({
+      where: { id, room: { property: { ownerProfile: { userId } } } },
+      select: { status: true, guestProfile: { select: { userId: true } } },
+    });
+    if (!reservation) {
+      throw new NotFoundException('Reserva não encontrada.');
+    }
+    if (!canOwnerCancel(reservation.status)) {
+      throw notCancellable();
+    }
+    await this.cancel({
+      id,
+      expectedStatus: reservation.status,
+      cancelledBy: ReservationActor.OWNER,
+      reason,
+      notifyUserId: reservation.guestProfile.userId,
+    });
+    return this.get(userId, id);
+  }
+
+  private async cancel(input: {
+    id: string;
+    expectedStatus: ReservationStatus;
+    cancelledBy: ReservationActor;
+    reason?: string;
+    notifyUserId?: string;
+  }) {
+    const notificationIds = await this.prisma.$transaction(async (tx) => {
+      const { count } = await tx.reservation.updateMany({
+        where: { id: input.id, status: input.expectedStatus },
+        data: {
+          status: ReservationStatus.CANCELLED,
+          cancelledBy: input.cancelledBy,
+          cancelledAt: new Date(),
+          cancelReason: input.reason,
+        },
+      });
+      if (count !== 1) {
+        return null;
+      }
+      return input.notifyUserId
+        ? this.notifications.notify(tx, [
+            {
+              userId: input.notifyUserId,
+              type: NotificationType.RESERVATION_CANCELLED,
+              reservationId: input.id,
+            },
+          ])
+        : [];
+    });
+    if (!notificationIds) {
+      throw notCancellable();
+    }
+    try {
+      await this.notifications.dispatch(notificationIds);
+    } catch (error) {
+      this.logger.error(
+        `Falha ao enfileirar a notificação da reserva ${input.id}: ${errorMessage(error)}`,
+      );
+    }
+  }
+
   occupiedNights(
     roomId: string,
     from: string,
@@ -295,6 +419,15 @@ export class ReservationsService {
     client: Client = this.prisma,
   ): Promise<Set<string>> {
     return this.nightsWithStatus(client, roomId, from, to, HOLDING_STATUSES);
+  }
+
+  reservedNights(
+    roomId: string,
+    from: string,
+    to: string,
+    client: Client = this.prisma,
+  ): Promise<Set<string>> {
+    return this.nightsWithStatus(client, roomId, from, to, RESERVED_STATUSES);
   }
 
   heldNights(
@@ -366,6 +499,8 @@ export class ReservationsService {
   ) {
     await transaction.$queryRaw`
       SELECT id FROM guest_profiles WHERE id = ${guest.id}::uuid FOR UPDATE`;
+    await transaction.$queryRaw`
+      SELECT id FROM rooms WHERE id = ${dto.roomId}::uuid FOR UPDATE`;
 
     const room = await transaction.room.findFirst({
       where: { id: dto.roomId, ...listedRoomWhere },

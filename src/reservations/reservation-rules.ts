@@ -18,6 +18,11 @@ export const HOLDING_STATUSES: ReservationStatus[] = [
   ReservationStatus.CHECKED_IN,
 ];
 
+export const RESERVED_STATUSES: ReservationStatus[] = [
+  ReservationStatus.CONFIRMED,
+  ReservationStatus.CHECKED_IN,
+];
+
 export type StayRejection =
   'INVALID_PERIOD' | 'OUTSIDE_WINDOW' | 'BLOCKED' | 'OCCUPIED';
 

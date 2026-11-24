@@ -2,6 +2,8 @@ import {
   Body,
   Controller,
   Get,
+  HttpCode,
+  HttpStatus,
   Param,
   ParseUUIDPipe,
   Post,
@@ -9,6 +11,7 @@ import {
 } from '@nestjs/common';
 import { AuthenticatedRequest, JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { CurrentUser } from '../users/current-user.decorator';
+import { GuestCancelReservationDto } from './dto/cancel-reservation.dto';
 import { CreateReservationDto } from './dto/create-reservation.dto';
 import { ReservationsService } from './reservations.service';
 
@@ -32,5 +35,15 @@ export class ReservationsController {
   @Get(':id')
   get(@CurrentUser() user: User, @Param('id', ParseUUIDPipe) id: string) {
     return this.reservationsService.get(user.id, id);
+  }
+
+  @Post(':id/cancel')
+  @HttpCode(HttpStatus.OK)
+  cancel(
+    @CurrentUser() user: User,
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: GuestCancelReservationDto,
+  ) {
+    return this.reservationsService.cancelAsGuest(user.id, id, dto.reason);
   }
 }

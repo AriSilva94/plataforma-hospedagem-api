@@ -1,6 +1,7 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import {
   Prisma,
+  ReservationStatus,
   RoomStatus,
   RoomVerificationStatus,
 } from '../generated/prisma/client';
@@ -16,6 +17,11 @@ import {
   toDbDate,
   todayInSaoPaulo,
 } from '../availability/availability-rules';
+import {
+  HOLDING_STATUSES,
+  RESERVED_STATUSES,
+  nightsBetween,
+} from '../reservations/reservation-rules';
 import { PublicPropertyQueryDto } from './dto/public-property-query.dto';
 
 type Period = { checkIn: string; checkOut: string };
@@ -113,6 +119,13 @@ const publicDetailSelectFor = ({ checkIn, checkOut }: Period) =>
     },
   }) satisfies Prisma.PropertySelect;
 
+const occupancyStatus = (reserved: boolean, held: boolean) => {
+  if (reserved) {
+    return 'RESERVED' as const;
+  }
+  return held ? ('IN_RESERVATION' as const) : ('AVAILABLE' as const);
+};
+
 @Injectable()
 export class PublicPropertiesService {
   constructor(
@@ -131,6 +144,31 @@ export class PublicPropertiesService {
     if (!property) {
       throw new NotFoundException('Imóvel não encontrado.');
     }
+
+    const evaluatedNights = new Set(
+      evaluated.checkIn === evaluated.checkOut
+        ? [evaluated.checkIn]
+        : nightsBetween(evaluated.checkIn, evaluated.checkOut),
+    );
+    const reservations = await this.prisma.reservation.findMany({
+      where: {
+        room: { propertyId },
+        status: { in: HOLDING_STATUSES },
+        checkIn: { lte: toDbDate(evaluated.checkOut) },
+        checkOut: { gt: toDbDate(evaluated.checkIn) },
+      },
+      select: { roomId: true, status: true, checkIn: true, checkOut: true },
+    });
+    const occupiedBy = (roomId: string, statuses: ReservationStatus[]) =>
+      reservations.some(
+        (reservation) =>
+          reservation.roomId === roomId &&
+          statuses.includes(reservation.status) &&
+          nightsBetween(
+            reservation.checkIn.toISOString().slice(0, 10),
+            reservation.checkOut.toISOString().slice(0, 10),
+          ).some((night) => evaluatedNights.has(night)),
+      );
 
     const { ownerProfile, ...rest } = property;
 
@@ -172,7 +210,10 @@ export class PublicPropertiesService {
             },
             today,
           )
-            ? ('AVAILABLE' as const)
+            ? occupancyStatus(
+                occupiedBy(room.id, RESERVED_STATUSES),
+                occupiedBy(room.id, [ReservationStatus.AWAITING_PAYMENT]),
+              )
             : ('BLOCKED' as const),
           media: room.media.map((item) => this.mediaService.toResponse(item)),
         }),

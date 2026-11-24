@@ -6,11 +6,15 @@ import {
 import { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../infrastructure/prisma/prisma.service';
 import { listedRoomWhere } from '../properties/public-listing';
+import { ReservationsService } from '../reservations/reservations.service';
 import {
+  DAY_IN_MS,
   availabilityWindowEnd,
+  fromUtcMs,
   isValidIsoDate,
   normalizeAvailability,
   toDbDate,
+  toUtcMs,
   todayInSaoPaulo,
 } from './availability-rules';
 import { UpdateAvailabilityDto } from './dto/update-availability.dto';
@@ -19,7 +23,10 @@ const toIsoDate = (value: Date): string => value.toISOString().slice(0, 10);
 
 @Injectable()
 export class AvailabilityService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly reservations: ReservationsService,
+  ) {}
 
   ownerGet(userId: string, roomId: string) {
     return this.read({ id: roomId, property: { ownerProfile: { userId } } });
@@ -69,6 +76,7 @@ export class AvailabilityService {
     const room = await this.prisma.room.findFirst({
       where,
       select: {
+        id: true,
         blockedWeekdays: true,
         blockedDates: {
           where: { date: { gte: toDbDate(today) } },
@@ -81,6 +89,11 @@ export class AvailabilityService {
       throw roomNotFound();
     }
     const windowEnd = availabilityWindowEnd(today);
+    const nightsEnd = fromUtcMs(toUtcMs(windowEnd) + DAY_IN_MS);
+    const [held, reserved] = await Promise.all([
+      this.reservations.heldNights(room.id, today, nightsEnd),
+      this.reservations.reservedNights(room.id, today, nightsEnd),
+    ]);
     return {
       today,
       windowEnd,
@@ -88,6 +101,8 @@ export class AvailabilityService {
       blockedDates: room.blockedDates
         .map(({ date }) => toIsoDate(date))
         .filter((date) => date <= windowEnd),
+      heldDates: [...held].sort(),
+      reservedDates: [...reserved].sort(),
     };
   }
 }

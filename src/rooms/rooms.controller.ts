@@ -10,10 +10,12 @@ import {
   Patch,
   Post,
   Put,
+  Res,
   UploadedFile,
   UseGuards,
 } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
+import type { Response } from 'express';
 import { AuthenticatedRequest, JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { ReorderMediaDto } from '../media/dto/reorder-media.dto';
 import type { UploadedMediaFile } from '../media/media.service';
@@ -69,12 +71,17 @@ export class RoomsController {
   }
 
   @Delete('rooms/:roomId')
-  @HttpCode(HttpStatus.NO_CONTENT)
-  remove(
+  async remove(
     @CurrentUser() user: User,
     @Param('roomId', ParseUUIDPipe) roomId: string,
+    @Res({ passthrough: true }) response: Response,
   ) {
-    return this.roomsService.remove(user.id, roomId);
+    const { archived } = await this.roomsService.remove(user.id, roomId);
+    if (!archived) {
+      response.status(HttpStatus.NO_CONTENT);
+      return;
+    }
+    return { archived };
   }
 
   @Post('rooms/:roomId/media')

@@ -9,6 +9,7 @@ import { Prisma } from '../generated/prisma/client';
 import { PrismaService } from '../infrastructure/prisma/prisma.service';
 import { MediaService } from '../media/media.service';
 import { canonicalCityOfState } from '../locations/brazilian-cities';
+import { HOLDING_STATUSES } from '../reservations/reservation-rules';
 import { listedRoomWhere } from '../properties/public-listing';
 import { ListPublicRoomsDto } from './dto/list-public-rooms.dto';
 import {
@@ -148,9 +149,17 @@ function checkInWhere(checkIn: string | undefined): Prisma.RoomWhereInput {
   ) {
     return {};
   }
+  const night = new Date(`${checkIn}T00:00:00Z`);
   return {
     NOT: { blockedWeekdays: { has: weekdayOf(checkIn) } },
-    blockedDates: { none: { date: new Date(`${checkIn}T00:00:00Z`) } },
+    blockedDates: { none: { date: night } },
+    reservations: {
+      none: {
+        status: { in: HOLDING_STATUSES },
+        checkIn: { lte: night },
+        checkOut: { gt: night },
+      },
+    },
   };
 }
 

@@ -42,19 +42,15 @@ export type ReservationRow = Prisma.ReservationGetPayload<{
 
 const toIsoDate = (value: Date): string => value.toISOString().slice(0, 10);
 
-export function toReservationResponse(
+type ReservationFieldsRow = Omit<ReservationRow, 'guestProfile'>;
+
+function toReservationFields(
   mediaService: MediaService,
-  reservation: ReservationRow,
-  viewerUserId: string,
+  reservation: ReservationFieldsRow,
 ) {
   const { room } = reservation;
   const checkIn = toIsoDate(reservation.checkIn);
   const checkOut = toIsoDate(reservation.checkOut);
-  const showPix =
-    reservation.guestProfile.userId === viewerUserId &&
-    reservation.status === ReservationStatus.AWAITING_PAYMENT &&
-    reservation.pixPayload !== null &&
-    reservation.pixEncodedImage !== null;
   return {
     id: reservation.id,
     status: reservation.status,
@@ -65,12 +61,6 @@ export function toReservationResponse(
     nightlyPriceCents: reservation.nightlyPriceCents,
     totalCents: reservation.totalCents,
     holdExpiresAt: reservation.holdExpiresAt,
-    pix: showPix
-      ? {
-          payload: reservation.pixPayload,
-          encodedImage: reservation.pixEncodedImage,
-        }
-      : null,
     room: {
       id: room.id,
       title: room.title,
@@ -83,5 +73,46 @@ export function toReservationResponse(
     cancelledBy: reservation.cancelledBy,
     cancelReason: reservation.cancelReason,
     createdAt: reservation.createdAt,
+  };
+}
+
+export function toReservationResponse(
+  mediaService: MediaService,
+  reservation: ReservationRow,
+  viewerUserId: string,
+) {
+  const showPix =
+    reservation.guestProfile.userId === viewerUserId &&
+    reservation.status === ReservationStatus.AWAITING_PAYMENT &&
+    reservation.pixPayload !== null &&
+    reservation.pixEncodedImage !== null;
+  return {
+    ...toReservationFields(mediaService, reservation),
+    pix: showPix
+      ? {
+          payload: reservation.pixPayload,
+          encodedImage: reservation.pixEncodedImage,
+        }
+      : null,
+  };
+}
+
+export const ownerReservationSelect = {
+  ...reservationSelect,
+  guestProfile: { select: { user: { select: { name: true } } } },
+} satisfies Prisma.ReservationSelect;
+
+export function toOwnerReservationResponse(
+  mediaService: MediaService,
+  {
+    guestProfile,
+    ...reservation
+  }: Prisma.ReservationGetPayload<{
+    select: typeof ownerReservationSelect;
+  }>,
+) {
+  return {
+    ...toReservationFields(mediaService, reservation),
+    guest: { name: guestProfile.user.name },
   };
 }
