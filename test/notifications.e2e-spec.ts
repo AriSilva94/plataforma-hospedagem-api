@@ -15,7 +15,7 @@ import {
   waitFor,
 } from './support/e2e';
 
-type SentMail = { to: string; subject: string; text: string };
+type SentMail = { to: string; subject: string; text: string; html: string };
 type ListBody = {
   unread: number;
   items: { id: string; type: string; message: string; readAt: string | null }[];
@@ -116,6 +116,17 @@ describe('Notificações (e2e)', () => {
     expect(await list(other.cookie)).toEqual({ unread: 0, items: [] });
   });
 
+  it('não marca como lidas as notificações de outro usuário', async () => {
+    await notify(guest.id, NotificationType.PAYMENT_REFUNDED);
+
+    await request(app.getHttpServer())
+      .post('/notifications/read')
+      .set('Cookie', other.cookie)
+      .expect(204);
+
+    expect((await list(guest.cookie)).unread).toBe(1);
+  });
+
   it('retorna 20 itens mas conta todas as não lidas', async () => {
     await notify(guest.id, NotificationType.RESERVATION_CANCELLED, 22);
 
@@ -145,9 +156,27 @@ describe('Notificações (e2e)', () => {
     const ids = await notify(guest.id, NotificationType.RESERVATION_CONFIRMED);
     const [active] = await notify(other.id, NotificationType.PAYMENT_REFUNDED);
 
-    await notifications.dispatch([...ids, active]);
+    await notifications.dispatch(ids);
+    await notifications.dispatch([active]);
     await waitFor(() => sentMail.length > 0);
 
     expect(sentMail.map((mail) => mail.to)).toEqual([other.email]);
+  });
+
+  it('escapa o título do quarto no HTML do e-mail', async () => {
+    const title = `<b>x</b>&"'`;
+    const { roomId } = await prisma.reservation.findUniqueOrThrow({
+      where: { id: reservationId },
+    });
+    await prisma.room.update({ where: { id: roomId }, data: { title } });
+    const ids = await notify(guest.id, NotificationType.PAYMENT_REFUNDED);
+
+    await notifications.dispatch(ids);
+    await waitFor(() => sentMail.length > 0);
+
+    const [mail] = sentMail;
+    expect(mail.html).toContain('&lt;b&gt;x&lt;/b&gt;&amp;&quot;&#39;');
+    expect(mail.html).not.toContain('<b>x</b>');
+    expect(mail.text).toContain(title);
   });
 });

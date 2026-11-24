@@ -2,6 +2,7 @@ import {
   EmailMessage,
   heading,
   layout,
+  escapeHtml,
   paragraph,
 } from '../auth/email-templates';
 import { NotificationType } from '../generated/prisma/client';
@@ -50,7 +51,7 @@ export function notificationEmail(
     html: layout({
       title,
       preheader: message,
-      content: [heading(title), paragraph(message)].join('\n'),
+      content: [heading(title), paragraph(escapeHtml(message))].join('\n'),
       reason:
         'Você recebeu este e-mail porque há uma atualização em uma reserva da sua conta CliqueQuarto.',
     }),
