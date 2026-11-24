@@ -1,4 +1,5 @@
 import { INestApplication } from '@nestjs/common';
+import { Queue } from 'bullmq';
 import { randomUUID } from 'crypto';
 import request from 'supertest';
 import { App } from 'supertest/types';
@@ -10,8 +11,10 @@ import {
   NotificationType,
   PaymentStatus,
   Prisma,
+  PropertyStatus,
   ReservationStatus,
   RoomStatus,
+  UserStatus,
   WebhookEventStatus,
 } from '../src/generated/prisma/client';
 import { PrismaService } from '../src/infrastructure/prisma/prisma.service';
@@ -44,6 +47,7 @@ describe('Webhook do Asaas (e2e)', () => {
   let guestId: string;
   let guestProfileId: string;
   let roomId: string;
+  let propertyId: string;
   let nextOffset = 30;
   const token = process.env.ASAAS_WEBHOOK_TOKEN ?? '';
   const eventIds: string[] = [];
@@ -55,7 +59,7 @@ describe('Webhook do Asaas (e2e)', () => {
     accounts = new TestAccounts(app, 'asaas-webhook');
     const owner = await accounts.create(['OWNER'], 'Dona de teste');
     ownerId = owner.id;
-    ({ roomId } = await publishProperty(app, owner.cookie));
+    ({ roomId, propertyId } = await publishProperty(app, owner.cookie));
     const guest = await accounts.create(['GUEST'], 'Hóspede de teste');
     guestId = guest.id;
     guestProfileId = (
@@ -297,6 +301,48 @@ describe('Webhook do Asaas (e2e)', () => {
     expect(asaas.refunded).not.toContain(paymentId);
   });
 
+  it('responde 5xx quando não consegue enfileirar e reenfileira na reentrega', async () => {
+    const booking = await reservation(ReservationStatus.AWAITING_PAYMENT);
+    const paymentId = asaasPayment(booking.pixQrCodeId);
+    const eventId = newEventId();
+    const body = {
+      id: eventId,
+      event: 'PAYMENT_RECEIVED',
+      payment: { id: paymentId, value: TOTAL_CENTS / 100, billingType: 'PIX' },
+    };
+    const failing = jest
+      .spyOn(Queue.prototype, 'add')
+      .mockRejectedValueOnce(new Error('Redis indisponível'));
+
+    try {
+      const failed = await post(body);
+      expect(failed.status).toBeGreaterThanOrEqual(500);
+    } finally {
+      failing.mockRestore();
+    }
+    const row = await prisma.processedWebhookEvent.findUniqueOrThrow({
+      where: { externalEventId: eventId },
+    });
+    expect(row.status).toBe(WebhookEventStatus.RECEIVED);
+
+    const enqueued = jest.spyOn(Queue.prototype, 'add');
+    try {
+      await post(body).expect(200);
+      expect(enqueued).toHaveBeenCalledWith(
+        expect.anything(),
+        { eventId: row.id },
+        expect.objectContaining({ jobId: row.id }),
+      );
+    } finally {
+      enqueued.mockRestore();
+    }
+    expect(
+      await prisma.processedWebhookEvent.count({
+        where: { externalEventId: eventId },
+      }),
+    ).toBe(1);
+  });
+
   it('estorna quando o valor consultado é diferente do total', async () => {
     const booking = await reservation(ReservationStatus.AWAITING_PAYMENT);
     const paymentId = asaasPayment(booking.pixQrCodeId, 10);
@@ -345,6 +391,58 @@ describe('Webhook do Asaas (e2e)', () => {
           where: { id: roomId },
           data: { status: RoomStatus.AVAILABLE },
         });
+      }
+
+      expect(await paymentRow(paymentId)).toMatchObject({
+        status: PaymentStatus.REFUND_REQUESTED,
+        refundReason: RefundReason.ROOM_UNAVAILABLE,
+      });
+      expect(asaas.refunded).toContain(paymentId);
+      expect(await reservationStatus(booking.id)).toBe(
+        ReservationStatus.EXPIRED,
+      );
+      expect(await notificationsOf(booking.id)).toHaveLength(0);
+    },
+  );
+
+  it.each([
+    [
+      'o imóvel está pausado',
+      () =>
+        prisma.property.update({
+          where: { id: propertyId },
+          data: { status: PropertyStatus.UNAVAILABLE },
+        }),
+      () =>
+        prisma.property.update({
+          where: { id: propertyId },
+          data: { status: PropertyStatus.ACTIVE },
+        }),
+    ],
+    [
+      'o proprietário está inativo',
+      () =>
+        prisma.user.update({
+          where: { id: ownerId },
+          data: { status: UserStatus.INACTIVE },
+        }),
+      () =>
+        prisma.user.update({
+          where: { id: ownerId },
+          data: { status: UserStatus.ACTIVE },
+        }),
+    ],
+  ])(
+    'estorna pagamento tardio quando %s',
+    async (_label, makeIneligible, restore) => {
+      const booking = await reservation(ReservationStatus.EXPIRED);
+      const paymentId = asaasPayment(booking.pixQrCodeId);
+      await makeIneligible();
+
+      try {
+        await processEvent('PAYMENT_RECEIVED', paymentId);
+      } finally {
+        await restore();
       }
 
       expect(await paymentRow(paymentId)).toMatchObject({
@@ -429,17 +527,43 @@ describe('Webhook do Asaas (e2e)', () => {
     expect(asaas.refunded).not.toContain(withoutQr);
   });
 
-  it('marca REFUND_FAILED quando o Asaas recusa o estorno (4xx) e conclui o evento', async () => {
+  it.each([400, 404, 422])(
+    'marca REFUND_FAILED quando o Asaas recusa o estorno com %s e conclui o evento',
+    async (status) => {
+      const booking = await reservation(ReservationStatus.CANCELLED);
+      const paymentId = asaasPayment(booking.pixQrCodeId);
+      asaas.refundError = new AsaasRequestError(status, 'Saldo insuficiente');
+
+      const event = await processEvent('PAYMENT_RECEIVED', paymentId);
+
+      expect(event.status).toBe(WebhookEventStatus.PROCESSED);
+      expect((await paymentRow(paymentId)).status).toBe(
+        PaymentStatus.REFUND_FAILED,
+      );
+    },
+  );
+
+  it('mantém REFUNDED quando a recusa do estorno chega depois de outra entrega estornar', async () => {
     const booking = await reservation(ReservationStatus.CANCELLED);
     const paymentId = asaasPayment(booking.pixQrCodeId);
-    asaas.refundError = new AsaasRequestError(400, 'Saldo insuficiente');
+    const spy = jest
+      .spyOn(asaas, 'refundPayment')
+      .mockImplementationOnce(async () => {
+        await prisma.payment.update({
+          where: { externalPaymentId: paymentId },
+          data: { status: PaymentStatus.REFUNDED },
+        });
+        throw new AsaasRequestError(400, 'Cobrança já estornada');
+      });
 
-    const event = await processEvent('PAYMENT_RECEIVED', paymentId);
+    try {
+      const event = await processEvent('PAYMENT_RECEIVED', paymentId);
+      expect(event.status).toBe(WebhookEventStatus.PROCESSED);
+    } finally {
+      spy.mockRestore();
+    }
 
-    expect(event.status).toBe(WebhookEventStatus.PROCESSED);
-    expect((await paymentRow(paymentId)).status).toBe(
-      PaymentStatus.REFUND_FAILED,
-    );
+    expect((await paymentRow(paymentId)).status).toBe(PaymentStatus.REFUNDED);
   });
 
   it('marca REFUNDED e notifica o hóspede quando o estorno é concluído', async () => {
@@ -647,6 +771,13 @@ describe('Webhook do Asaas (e2e)', () => {
   it.each([
     ['erro de rede', () => new Error('socket hang up')],
     ['erro 5xx do Asaas', () => new AsaasRequestError(502, 'Bad gateway')],
+    [
+      'erro 429 do Asaas',
+      () => new AsaasRequestError(429, 'Too many requests'),
+    ],
+    ['erro 401 do Asaas', () => new AsaasRequestError(401, 'Unauthorized')],
+    ['erro 403 do Asaas', () => new AsaasRequestError(403, 'Forbidden')],
+    ['erro 408 do Asaas', () => new AsaasRequestError(408, 'Request timeout')],
   ])(
     'mantém o estorno pendente e reprocessa após %s',
     async (_label, makeError) => {

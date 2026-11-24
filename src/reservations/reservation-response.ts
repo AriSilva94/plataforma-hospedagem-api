@@ -3,7 +3,7 @@ import { MediaService } from '../media/media.service';
 import { coverMedia } from '../rooms/public-room-card';
 import { nightsBetween } from './reservation-rules';
 
-export const reservationSelect = {
+const reservationFieldsSelect = {
   id: true,
   status: true,
   checkIn: true,
@@ -12,12 +12,9 @@ export const reservationSelect = {
   nightlyPriceCents: true,
   totalCents: true,
   holdExpiresAt: true,
-  pixPayload: true,
-  pixEncodedImage: true,
   cancelledBy: true,
   cancelReason: true,
   createdAt: true,
-  guestProfile: { select: { userId: true } },
   room: {
     select: {
       id: true,
@@ -36,13 +33,22 @@ export const reservationSelect = {
   },
 } satisfies Prisma.ReservationSelect;
 
+export const reservationSelect = {
+  ...reservationFieldsSelect,
+  pixPayload: true,
+  pixEncodedImage: true,
+  guestProfile: { select: { userId: true } },
+} satisfies Prisma.ReservationSelect;
+
 export type ReservationRow = Prisma.ReservationGetPayload<{
   select: typeof reservationSelect;
 }>;
 
 const toIsoDate = (value: Date): string => value.toISOString().slice(0, 10);
 
-type ReservationFieldsRow = Omit<ReservationRow, 'guestProfile'>;
+type ReservationFieldsRow = Prisma.ReservationGetPayload<{
+  select: typeof reservationFieldsSelect;
+}>;
 
 function toReservationFields(
   mediaService: MediaService,
@@ -98,7 +104,7 @@ export function toReservationResponse(
 }
 
 export const ownerReservationSelect = {
-  ...reservationSelect,
+  ...reservationFieldsSelect,
   guestProfile: { select: { user: { select: { name: true } } } },
 } satisfies Prisma.ReservationSelect;
 

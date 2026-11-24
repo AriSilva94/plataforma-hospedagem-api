@@ -4,6 +4,7 @@ import { EnvironmentService } from '../infrastructure/environment/environment.se
 
 const PIX_QR_EXPIRATION_SECONDS = 900;
 const REQUEST_TIMEOUT_MS = 10000;
+const MIN_WEBHOOK_TOKEN_LENGTH = 32;
 
 export const AsaasPaymentStatus = {
   RECEIVED: 'RECEIVED',
@@ -95,7 +96,11 @@ export class AsaasClient {
 
   isValidWebhookToken(token: string | undefined): boolean {
     const expected = this.environmentService.get('ASAAS_WEBHOOK_TOKEN');
-    if (!expected || token === undefined) {
+    if (
+      !expected ||
+      expected.length < MIN_WEBHOOK_TOKEN_LENGTH ||
+      token === undefined
+    ) {
       return false;
     }
     const received = Buffer.from(token);

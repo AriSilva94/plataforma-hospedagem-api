@@ -43,6 +43,7 @@ export class PaymentsQueue implements OnModuleDestroy {
       this.logger.error(
         `Falha ao enfileirar o evento de webhook ${eventId}: ${error instanceof Error ? error.message : String(error)}`,
       );
+      throw error;
     }
   }
 }

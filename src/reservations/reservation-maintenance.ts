@@ -41,9 +41,15 @@ export class ReservationMaintenance implements OnModuleInit, OnModuleDestroy {
         `Falha na fila de manutenção de reservas: ${error.message}`,
       );
     });
-    await this.queue.upsertJobScheduler(TICK_SCHEDULER_ID, {
-      every: TICK_EVERY_MS,
-    });
+    try {
+      await this.queue.upsertJobScheduler(TICK_SCHEDULER_ID, {
+        every: TICK_EVERY_MS,
+      });
+    } catch (error) {
+      this.logger.error(
+        `Falha ao registrar o agendamento da manutenção de reservas: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
 
     this.worker = new Worker(
       RESERVATION_MAINTENANCE_QUEUE_NAME,

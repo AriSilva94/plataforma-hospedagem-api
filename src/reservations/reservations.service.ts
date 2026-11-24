@@ -33,6 +33,7 @@ import {
 } from '../users/personal-data';
 import { CreateReservationDto } from './dto/create-reservation.dto';
 import {
+  ReservationRow,
   ownerReservationSelect,
   reservationSelect,
   toOwnerReservationResponse,
@@ -57,7 +58,7 @@ type Guest = { id: string; genderIdentity: GenderIdentity | null };
 const MAX_INT = 2147483647;
 const QR_DESCRIPTION_MAX_LENGTH = 100;
 const MAINTENANCE_BATCH_SIZE = 100;
-const OWNER_LIST_LIMIT = 200;
+const RESERVATION_LIST_LIMIT = 200;
 
 const toIsoDate = (value: Date): string => value.toISOString().slice(0, 10);
 
@@ -215,6 +216,7 @@ export class ReservationsService {
     }
 
     let qr: StaticPixQr | undefined;
+    let row: ReservationRow;
     try {
       qr = await this.asaas.createStaticPixQr({
         reservationId: reservation.id,
@@ -225,7 +227,7 @@ export class ReservationsService {
             QR_DESCRIPTION_MAX_LENGTH,
           ),
       });
-      const row = await this.prisma.reservation.update({
+      row = await this.prisma.reservation.update({
         where: { id: reservation.id },
         data: {
           pixQrCodeId: qr.id,
@@ -234,7 +236,6 @@ export class ReservationsService {
         },
         select: reservationSelect,
       });
-      return toReservationResponse(this.mediaService, row, userId);
     } catch (error) {
       this.logger.error(
         `Falha ao gerar o PIX da reserva ${reservation.id}: ${errorMessage(error)}`,
@@ -255,6 +256,7 @@ export class ReservationsService {
         'Não foi possível gerar o pagamento. Tente novamente.',
       );
     }
+    return toReservationResponse(this.mediaService, row, userId);
   }
 
   private async deleteQrQuietly(reservationId: string, qrId: string) {
@@ -271,6 +273,7 @@ export class ReservationsService {
     const rows = await this.prisma.reservation.findMany({
       where: { guestProfile: { userId } },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      take: RESERVATION_LIST_LIMIT,
       select: reservationSelect,
     });
     return {
@@ -301,7 +304,7 @@ export class ReservationsService {
     const rows = await this.prisma.reservation.findMany({
       where: { room: { property: { ownerProfile: { userId } } }, status },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-      take: OWNER_LIST_LIMIT,
+      take: RESERVATION_LIST_LIMIT,
       select: ownerReservationSelect,
     });
     return {

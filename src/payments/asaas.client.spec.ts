@@ -171,5 +171,17 @@ describe('AsaasClient', () => {
       expect(client.isValidWebhookToken('')).toBe(false);
       expect(client.isValidWebhookToken('anything')).toBe(false);
     });
+
+    it('treats a configured token shorter than 32 characters as not configured', () => {
+      const short = 'x'.repeat(31);
+      env.ASAAS_WEBHOOK_TOKEN = short;
+      expect(client.isValidWebhookToken(short)).toBe(false);
+    });
+
+    it('accepts a configured token with exactly 32 characters', () => {
+      const minimum = 'y'.repeat(32);
+      env.ASAAS_WEBHOOK_TOKEN = minimum;
+      expect(client.isValidWebhookToken(minimum)).toBe(true);
+    });
   });
 });

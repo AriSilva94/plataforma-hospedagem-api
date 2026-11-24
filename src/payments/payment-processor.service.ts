@@ -4,11 +4,11 @@ import {
   PaymentStatus,
   Prisma,
   ReservationStatus,
-  RoomStatus,
   WebhookEventStatus,
 } from '../generated/prisma/client';
 import { PrismaService } from '../infrastructure/prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import { listedRoomWhere } from '../properties/public-listing';
 import {
   ReservationsService,
   isReservationOverlapError,
@@ -62,10 +62,13 @@ type LockedReservation = Prisma.ReservationGetPayload<{
 
 const toIsoDate = (value: Date): string => value.toISOString().slice(0, 10);
 
+const TRANSIENT_CLIENT_ERROR_STATUSES = [401, 403, 408, 429];
+
 const isRefundRejection = (error: unknown): boolean =>
   error instanceof AsaasRequestError &&
   error.status >= 400 &&
-  error.status < 500;
+  error.status < 500 &&
+  !TRANSIENT_CLIENT_ERROR_STATUSES.includes(error.status);
 
 const errorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
@@ -281,11 +284,10 @@ export class PaymentProcessor {
   ): Promise<RefundReason | null> {
     await tx.$queryRaw`
       SELECT id FROM rooms WHERE id = ${reservation.roomId}::uuid FOR UPDATE`;
-    const room = await tx.room.findUniqueOrThrow({
-      where: { id: reservation.roomId },
-      select: { status: true },
+    const listed = await tx.room.count({
+      where: { id: reservation.roomId, ...listedRoomWhere },
     });
-    if (room.status !== RoomStatus.AVAILABLE) {
+    if (listed === 0) {
       return RefundReason.ROOM_UNAVAILABLE;
     }
     const occupied = await this.reservations.occupiedNights(
@@ -327,8 +329,8 @@ export class PaymentProcessor {
       if (!isRefundRejection(error)) {
         throw error;
       }
-      await this.prisma.payment.update({
-        where: { externalPaymentId },
+      await this.prisma.payment.updateMany({
+        where: { externalPaymentId, status: PaymentStatus.REFUND_REQUESTED },
         data: { status: PaymentStatus.REFUND_FAILED },
       });
     }

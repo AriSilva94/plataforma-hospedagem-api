@@ -13,6 +13,7 @@ import {
   ReservationStatus,
 } from '../src/generated/prisma/client';
 import { PrismaService } from '../src/infrastructure/prisma/prisma.service';
+import { MediaService } from '../src/media/media.service';
 import { TestAccounts, createE2eApp, publishProperty } from './support/e2e';
 import { FakeAsaasClient } from './support/fake-asaas';
 
@@ -286,6 +287,27 @@ describe('Reservas (e2e)', () => {
     );
     expect(asaas.deleted).toContain(qr?.id);
     await reserve(await guest(), day(75), day(76)).expect(201);
+  });
+
+  it('mantém a reserva e o QR quando a falha acontece depois de gravar o PIX', async () => {
+    const account = await guest();
+    const spy = jest
+      .spyOn(app.get(MediaService), 'cover')
+      .mockImplementationOnce(() => {
+        throw new Error('Falha simulada ao montar a resposta');
+      });
+    try {
+      const response = await reserve(account, day(77), day(78));
+      expect(response.status).toBe(500);
+    } finally {
+      spy.mockRestore();
+    }
+    const stored = await prisma.reservation.findFirstOrThrow({
+      where: { guestProfile: { userId: account.id } },
+    });
+    expect(stored.status).toBe(ReservationStatus.AWAITING_PAYMENT);
+    expect(stored.pixQrCodeId).not.toBeNull();
+    expect(asaas.deleted).not.toContain(stored.pixQrCodeId);
   });
 
   it('aceita só uma de duas reservas simultâneas nas mesmas datas', async () => {
