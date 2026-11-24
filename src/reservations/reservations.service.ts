@@ -384,7 +384,7 @@ export class ReservationsService {
           status: ReservationStatus.CANCELLED,
           cancelledBy: input.cancelledBy,
           cancelledAt: new Date(),
-          cancelReason: input.reason,
+          cancelReason: input.reason || null,
         },
       });
       if (count !== 1) {

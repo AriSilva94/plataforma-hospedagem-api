@@ -1,4 +1,4 @@
-import { INestApplication } from '@nestjs/common';
+import { INestApplication, Logger } from '@nestjs/common';
 import request from 'supertest';
 import { App } from 'supertest/types';
 import {
@@ -8,6 +8,7 @@ import {
 import {
   GenderIdentity,
   NotificationType,
+  Prisma,
   ReservationActor,
   ReservationStatus,
   RoomStatus,
@@ -168,6 +169,42 @@ describe('Cancelamento e ocupação de reservas (e2e)', () => {
         type: NotificationType.RESERVATION_CANCELLED,
       });
       await reserve(await guest(), 120, 122).expect(201);
+    });
+
+    it('grava motivo só com espaços como nulo', async () => {
+      const account = await guest();
+      const { id } = await seed(account, ReservationStatus.CONFIRMED, 340, 342);
+
+      await guestCancel(account, id, { reason: '   ' }).expect(200);
+
+      expect(
+        (await prisma.reservation.findUniqueOrThrow({ where: { id } }))
+          .cancelReason,
+      ).toBeNull();
+    });
+
+    it('cancela mesmo quando apagar o QR no Asaas falha, registrando o erro', async () => {
+      const account = await guest();
+      const created = await reserve(account, 350, 352).expect(201);
+      const { id } = created.body as { id: string };
+      const { pixQrCodeId } = await prisma.reservation.findUniqueOrThrow({
+        where: { id },
+      });
+      asaas.failDeleteIds.add(pixQrCodeId as string);
+      const logged = jest
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => {});
+
+      const response = await guestCancel(account, id).expect(200);
+
+      expect(response.body).toMatchObject({
+        status: ReservationStatus.CANCELLED,
+      });
+      expect(logged).toHaveBeenCalledWith(
+        expect.stringContaining(`Falha ao apagar o QR PIX da reserva ${id}`),
+      );
+      asaas.failDeleteIds.clear();
+      jest.restoreAllMocks();
     });
 
     it('recusa estados finais e terceiros', async () => {
@@ -546,32 +583,105 @@ describe('Cancelamento e ocupação de reservas (e2e)', () => {
       ).toBe(RoomStatus.AVAILABLE);
     });
 
-    it('não aceita ao mesmo tempo pausar o quarto e criar reserva', async () => {
-      for (const offset of [300, 310, 320]) {
-        const { roomId: racedRoom } = await publishProperty(app, owner.cookie);
-        const account = await guest();
-
-        const [pause, reservation] = await Promise.all([
-          http()
-            .patch(`/owner/rooms/${racedRoom}`)
-            .set('Cookie', owner.cookie)
-            .send({ status: RoomStatus.UNAVAILABLE }),
-          reserve(account, offset, offset + 2, racedRoom),
-        ]);
-
-        const outcome = [pause.status, reservation.status];
-        expect([
-          [200, 404],
-          [409, 201],
-        ]).toContainEqual(outcome);
-        const holding = await prisma.reservation.count({
-          where: { roomId: racedRoom },
-        });
-        const room = await prisma.room.findUniqueOrThrow({
-          where: { id: racedRoom },
-        });
-        expect(holding === 0).toBe(room.status === RoomStatus.UNAVAILABLE);
+    async function untilBackendWaitsOnLock() {
+      const deadline = Date.now() + 5000;
+      for (;;) {
+        const [{ waiting }] = await prisma.$queryRaw<{ waiting: number }[]>`
+          SELECT count(*)::int AS waiting FROM pg_stat_activity
+          WHERE wait_event_type = 'Lock' AND datname = current_database()`;
+        if (waiting > 0) {
+          return;
+        }
+        if (Date.now() > deadline) {
+          throw new Error('Nenhuma requisição aguardou o lock do quarto.');
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
       }
+    }
+
+    async function holdingRoomLock(
+      targetRoomId: string,
+      work: (tx: Prisma.TransactionClient) => Promise<void>,
+    ) {
+      let release = () => {};
+      const proceed = new Promise<void>((resolve) => (release = resolve));
+      let markLocked = () => {};
+      const locked = new Promise<void>((resolve) => (markLocked = resolve));
+      const holder = prisma.$transaction(
+        async (tx) => {
+          await tx.$queryRaw`
+            SELECT id FROM rooms WHERE id = ${targetRoomId}::uuid FOR UPDATE`;
+          markLocked();
+          await proceed;
+          await work(tx);
+        },
+        { timeout: 20000 },
+      );
+      await locked;
+      return {
+        finish: async () => {
+          release();
+          await holder;
+        },
+      };
+    }
+
+    it('a reserva espera o lock do quarto e é recusada se ele foi pausado', async () => {
+      const { roomId: racedRoom } = await publishProperty(app, owner.cookie);
+      const account = await guest();
+      const lock = await holdingRoomLock(racedRoom, async (tx) => {
+        await tx.room.update({
+          where: { id: racedRoom },
+          data: { status: RoomStatus.UNAVAILABLE },
+        });
+      });
+
+      const pending = Promise.resolve(reserve(account, 300, 302, racedRoom));
+      await untilBackendWaitsOnLock();
+      await lock.finish();
+
+      expect((await pending).status).toBe(404);
+      expect(
+        await prisma.reservation.count({ where: { roomId: racedRoom } }),
+      ).toBe(0);
+    });
+
+    it('a pausa do quarto espera o lock e é recusada se uma reserva foi criada', async () => {
+      const { roomId: racedRoom } = await publishProperty(app, owner.cookie);
+      const account = await guest();
+      const lock = await holdingRoomLock(racedRoom, async (tx) => {
+        const { id: guestProfileId } = await tx.guestProfile.findUniqueOrThrow({
+          where: { userId: account.id },
+        });
+        await tx.reservation.create({
+          data: {
+            roomId: racedRoom,
+            guestProfileId,
+            status: ReservationStatus.AWAITING_PAYMENT,
+            checkIn: toDbDate(day(310)),
+            checkOut: toDbDate(day(312)),
+            guests: 1,
+            nightlyPriceCents: 15000,
+            totalCents: 30000,
+            holdExpiresAt: new Date(Date.now() + 10 * 60 * 1000),
+          },
+        });
+      });
+
+      const pending = Promise.resolve(
+        http()
+          .patch(`/owner/rooms/${racedRoom}`)
+          .set('Cookie', owner.cookie)
+          .send({ status: RoomStatus.UNAVAILABLE }),
+      );
+      await untilBackendWaitsOnLock();
+      await lock.finish();
+
+      expect((await pending).status).toBe(409);
+      expect(
+        (await prisma.room.findUniqueOrThrow({ where: { id: racedRoom } }))
+          .status,
+      ).toBe(RoomStatus.AVAILABLE);
     });
   });
 });

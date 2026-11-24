@@ -11,6 +11,7 @@ import {
   PaymentStatus,
   Prisma,
   ReservationStatus,
+  RoomStatus,
   WebhookEventStatus,
 } from '../src/generated/prisma/client';
 import { PrismaService } from '../src/infrastructure/prisma/prisma.service';
@@ -326,6 +327,37 @@ describe('Webhook do Asaas (e2e)', () => {
     expect((await paymentRow(paymentId)).status).toBe(PaymentStatus.RECEIVED);
     expect(await notificationsOf(booking.id)).toHaveLength(2);
   });
+
+  it.each([RoomStatus.UNAVAILABLE, RoomStatus.INACTIVE])(
+    'estorna pagamento tardio quando o quarto está %s',
+    async (roomStatus) => {
+      const booking = await reservation(ReservationStatus.EXPIRED);
+      const paymentId = asaasPayment(booking.pixQrCodeId);
+      await prisma.room.update({
+        where: { id: roomId },
+        data: { status: roomStatus },
+      });
+
+      try {
+        await processEvent('PAYMENT_RECEIVED', paymentId);
+      } finally {
+        await prisma.room.update({
+          where: { id: roomId },
+          data: { status: RoomStatus.AVAILABLE },
+        });
+      }
+
+      expect(await paymentRow(paymentId)).toMatchObject({
+        status: PaymentStatus.REFUND_REQUESTED,
+        refundReason: RefundReason.ROOM_UNAVAILABLE,
+      });
+      expect(asaas.refunded).toContain(paymentId);
+      expect(await reservationStatus(booking.id)).toBe(
+        ReservationStatus.EXPIRED,
+      );
+      expect(await notificationsOf(booking.id)).toHaveLength(0);
+    },
+  );
 
   it('estorna pagamento tardio quando as datas foram ocupadas', async () => {
     const offset = (nextOffset += 5);

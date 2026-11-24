@@ -4,6 +4,7 @@ import {
   PaymentStatus,
   Prisma,
   ReservationStatus,
+  RoomStatus,
   WebhookEventStatus,
 } from '../generated/prisma/client';
 import { PrismaService } from '../infrastructure/prisma/prisma.service';
@@ -255,9 +256,7 @@ export class PaymentProcessor {
         await this.confirm(tx, reservation.id);
         return null;
       case ReservationStatus.EXPIRED:
-        return (await this.confirmLatePayment(tx, reservation))
-          ? null
-          : RefundReason.DATES_TAKEN;
+        return this.confirmLatePayment(tx, reservation);
       case ReservationStatus.CANCELLED:
         return RefundReason.RESERVATION_CLOSED;
       case ReservationStatus.CONFIRMED:
@@ -279,7 +278,16 @@ export class PaymentProcessor {
   private async confirmLatePayment(
     tx: Client,
     reservation: LockedReservation,
-  ): Promise<boolean> {
+  ): Promise<RefundReason | null> {
+    await tx.$queryRaw`
+      SELECT id FROM rooms WHERE id = ${reservation.roomId}::uuid FOR UPDATE`;
+    const room = await tx.room.findUniqueOrThrow({
+      where: { id: reservation.roomId },
+      select: { status: true },
+    });
+    if (room.status !== RoomStatus.AVAILABLE) {
+      return RefundReason.ROOM_UNAVAILABLE;
+    }
     const occupied = await this.reservations.occupiedNights(
       reservation.roomId,
       toIsoDate(reservation.checkIn),
@@ -287,18 +295,18 @@ export class PaymentProcessor {
       tx,
     );
     if (occupied.size > 0) {
-      return false;
+      return RefundReason.DATES_TAKEN;
     }
     await tx.$executeRaw`SAVEPOINT confirm_late_payment`;
     try {
       await this.confirm(tx, reservation.id);
-      return true;
+      return null;
     } catch (error) {
       if (!isReservationOverlapError(error)) {
         throw error;
       }
       await tx.$executeRaw`ROLLBACK TO SAVEPOINT confirm_late_payment`;
-      return false;
+      return RefundReason.DATES_TAKEN;
     }
   }
 
