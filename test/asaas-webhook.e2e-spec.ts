@@ -14,6 +14,10 @@ import {
   WebhookEventStatus,
 } from '../src/generated/prisma/client';
 import { PrismaService } from '../src/infrastructure/prisma/prisma.service';
+import {
+  AsaasPaymentStatus,
+  AsaasRequestError,
+} from '../src/payments/asaas.client';
 import { PaymentProcessor } from '../src/payments/payment-processor.service';
 import { RefundReason } from '../src/payments/payment-refund-reasons';
 import { TestAccounts, createE2eApp, publishProperty } from './support/e2e';
@@ -62,7 +66,7 @@ describe('Webhook do Asaas (e2e)', () => {
 
   afterEach(() => {
     asaas.failGetPayment = false;
-    asaas.failRefund = false;
+    asaas.refundError = null;
   });
 
   afterAll(async () => {
@@ -106,12 +110,46 @@ describe('Webhook do Asaas (e2e)', () => {
     });
   }
 
-  function asaasPayment(pixQrCodeId: string | null, value = TOTAL_CENTS / 100) {
+  function asaasPayment(
+    pixQrCodeId: string | null,
+    value = TOTAL_CENTS / 100,
+    status: string = AsaasPaymentStatus.RECEIVED,
+  ) {
     const id = `pay_${randomUUID()}`;
     paymentIds.push(id);
-    asaas.payments.set(id, { id, value, status: 'RECEIVED', pixQrCodeId });
+    asaas.payments.set(id, { id, value, status, pixQrCodeId });
     return id;
   }
+
+  function setAsaasStatus(id: string, status: string) {
+    const payment = asaas.payments.get(id);
+    if (payment) {
+      asaas.payments.set(id, { ...payment, status });
+    }
+  }
+
+  async function stuckRefund(asaasStatus: string) {
+    const booking = await reservation(ReservationStatus.CANCELLED);
+    const paymentId = asaasPayment(
+      booking.pixQrCodeId,
+      TOTAL_CENTS / 100,
+      asaasStatus,
+    );
+    await prisma.payment.create({
+      data: {
+        externalPaymentId: paymentId,
+        reservationId: booking.id,
+        pixQrCodeId: booking.pixQrCodeId,
+        amountCents: TOTAL_CENTS,
+        status: PaymentStatus.REFUND_REQUESTED,
+        refundReason: RefundReason.RESERVATION_CLOSED,
+      },
+    });
+    return paymentId;
+  }
+
+  const refundCalls = (id: string) =>
+    asaas.refunded.filter((refunded) => refunded === id).length;
 
   const post = (body: unknown, header: string | null = token) => {
     const call = http().post('/webhooks/asaas');
@@ -359,10 +397,10 @@ describe('Webhook do Asaas (e2e)', () => {
     expect(asaas.refunded).not.toContain(withoutQr);
   });
 
-  it('marca REFUND_FAILED quando o estorno falha e conclui o evento', async () => {
+  it('marca REFUND_FAILED quando o Asaas recusa o estorno (4xx) e conclui o evento', async () => {
     const booking = await reservation(ReservationStatus.CANCELLED);
     const paymentId = asaasPayment(booking.pixQrCodeId);
-    asaas.failRefund = true;
+    asaas.refundError = new AsaasRequestError(400, 'Saldo insuficiente');
 
     const event = await processEvent('PAYMENT_RECEIVED', paymentId);
 
@@ -376,6 +414,7 @@ describe('Webhook do Asaas (e2e)', () => {
     const booking = await reservation(ReservationStatus.CANCELLED);
     const paymentId = asaasPayment(booking.pixQrCodeId);
     await processEvent('PAYMENT_RECEIVED', paymentId);
+    setAsaasStatus(paymentId, AsaasPaymentStatus.REFUNDED);
 
     const event = await processEvent('PAYMENT_REFUNDED', paymentId);
     await processEvent('PAYMENT_REFUNDED', paymentId);
@@ -524,4 +563,133 @@ describe('Webhook do Asaas (e2e)', () => {
         .status,
     ).toBe(WebhookEventStatus.PROCESSED);
   });
+
+  it.each([
+    AsaasPaymentStatus.PENDING,
+    AsaasPaymentStatus.REFUNDED,
+    AsaasPaymentStatus.REFUND_IN_PROGRESS,
+  ])('ignora recebimento quando o Asaas informa status %s', async (status) => {
+    const booking = await reservation(ReservationStatus.AWAITING_PAYMENT);
+    const paymentId = asaasPayment(
+      booking.pixQrCodeId,
+      TOTAL_CENTS / 100,
+      status,
+    );
+
+    const event = await processEvent('PAYMENT_RECEIVED', paymentId);
+
+    expect(event.status).toBe(WebhookEventStatus.IGNORED);
+    expect(await reservationStatus(booking.id)).toBe(
+      ReservationStatus.AWAITING_PAYMENT,
+    );
+    expect(
+      await prisma.payment.count({ where: { externalPaymentId: paymentId } }),
+    ).toBe(0);
+    expect(asaas.refunded).not.toContain(paymentId);
+    expect(await notificationsOf(booking.id)).toHaveLength(0);
+  });
+
+  it('retoma estorno pendente quando o Asaas ainda informa o pagamento como recebido', async () => {
+    const paymentId = await stuckRefund(AsaasPaymentStatus.RECEIVED);
+
+    const event = await processEvent('PAYMENT_RECEIVED', paymentId);
+
+    expect(event.status).toBe(WebhookEventStatus.PROCESSED);
+    expect(refundCalls(paymentId)).toBe(1);
+    expect((await paymentRow(paymentId)).status).toBe(
+      PaymentStatus.REFUND_REQUESTED,
+    );
+  });
+
+  it('não pede o estorno de novo quando o Asaas já registrou o pedido', async () => {
+    const paymentId = await stuckRefund(AsaasPaymentStatus.REFUND_REQUESTED);
+
+    await processEvent('PAYMENT_RECEIVED', paymentId);
+
+    expect(refundCalls(paymentId)).toBe(0);
+    expect((await paymentRow(paymentId)).status).toBe(
+      PaymentStatus.REFUND_REQUESTED,
+    );
+  });
+
+  it.each([
+    ['erro de rede', () => new Error('socket hang up')],
+    ['erro 5xx do Asaas', () => new AsaasRequestError(502, 'Bad gateway')],
+  ])(
+    'mantém o estorno pendente e reprocessa após %s',
+    async (_label, makeError) => {
+      const booking = await reservation(ReservationStatus.CANCELLED);
+      const paymentId = asaasPayment(booking.pixQrCodeId);
+      const id = await deliver('PAYMENT_RECEIVED', paymentId);
+      asaas.refundError = makeError();
+
+      await expect(processor.handleEvent(id)).rejects.toThrow();
+
+      const failed = await prisma.processedWebhookEvent.findUniqueOrThrow({
+        where: { id },
+      });
+      expect(failed.status).toBe(WebhookEventStatus.FAILED);
+      expect((await paymentRow(paymentId)).status).toBe(
+        PaymentStatus.REFUND_REQUESTED,
+      );
+      expect(refundCalls(paymentId)).toBe(0);
+
+      asaas.refundError = null;
+      await processor.handleEvent(id);
+      await processor.handleEvent(id);
+
+      const processed = await prisma.processedWebhookEvent.findUniqueOrThrow({
+        where: { id },
+      });
+      expect(processed.status).toBe(WebhookEventStatus.PROCESSED);
+      expect(refundCalls(paymentId)).toBe(1);
+      expect(await paymentRow(paymentId)).toMatchObject({
+        status: PaymentStatus.REFUND_REQUESTED,
+        refundReason: RefundReason.RESERVATION_CLOSED,
+      });
+    },
+  );
+
+  it('ignora PAYMENT_REFUNDED quando o Asaas não informa o pagamento como estornado', async () => {
+    const booking = await reservation(ReservationStatus.CANCELLED);
+    const paymentId = asaasPayment(booking.pixQrCodeId);
+    await processEvent('PAYMENT_RECEIVED', paymentId);
+
+    const event = await processEvent('PAYMENT_REFUNDED', paymentId);
+
+    expect(event.status).toBe(WebhookEventStatus.IGNORED);
+    expect((await paymentRow(paymentId)).status).toBe(
+      PaymentStatus.REFUND_REQUESTED,
+    );
+    expect(await notificationsOf(booking.id)).toHaveLength(0);
+  });
+
+  it('mantém REFUNDED quando a negativa de estorno chega atrasada', async () => {
+    const booking = await reservation(ReservationStatus.CANCELLED);
+    const paymentId = asaasPayment(booking.pixQrCodeId);
+    await processEvent('PAYMENT_RECEIVED', paymentId);
+    setAsaasStatus(paymentId, AsaasPaymentStatus.REFUNDED);
+    await processEvent('PAYMENT_REFUNDED', paymentId);
+
+    await processEvent('PAYMENT_REFUND_DENIED', paymentId);
+
+    expect((await paymentRow(paymentId)).status).toBe(PaymentStatus.REFUNDED);
+  });
+
+  it.each([ReservationStatus.CHECKED_IN, ReservationStatus.CHECKED_OUT])(
+    'estorna pagamento de reserva %s',
+    async (status) => {
+      const booking = await reservation(status);
+      const paymentId = asaasPayment(booking.pixQrCodeId);
+
+      await processEvent('PAYMENT_RECEIVED', paymentId);
+
+      expect(await paymentRow(paymentId)).toMatchObject({
+        status: PaymentStatus.REFUND_REQUESTED,
+        refundReason: RefundReason.RESERVATION_CLOSED,
+      });
+      expect(asaas.refunded).toContain(paymentId);
+      expect(await reservationStatus(booking.id)).toBe(status);
+    },
+  );
 });

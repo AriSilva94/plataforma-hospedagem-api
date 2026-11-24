@@ -12,7 +12,11 @@ import {
   ReservationsService,
   isReservationOverlapError,
 } from '../reservations/reservations.service';
-import { AsaasClient } from './asaas.client';
+import {
+  AsaasClient,
+  AsaasPaymentStatus,
+  AsaasRequestError,
+} from './asaas.client';
 import { RefundReason } from './payment-refund-reasons';
 
 export const ASAAS_PROVIDER = 'ASAAS';
@@ -24,6 +28,10 @@ const AsaasEventType = {
 } as const;
 
 const ERROR_MAX_LENGTH = 500;
+const PAID_STATUSES: string[] = [
+  AsaasPaymentStatus.RECEIVED,
+  AsaasPaymentStatus.CONFIRMED,
+];
 const FINISHED_STATUSES: WebhookEventStatus[] = [
   WebhookEventStatus.PROCESSED,
   WebhookEventStatus.IGNORED,
@@ -52,6 +60,11 @@ type LockedReservation = Prisma.ReservationGetPayload<{
 }>;
 
 const toIsoDate = (value: Date): string => value.toISOString().slice(0, 10);
+
+const isRefundRejection = (error: unknown): boolean =>
+  error instanceof AsaasRequestError &&
+  error.status >= 400 &&
+  error.status < 500;
 
 const errorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
@@ -106,11 +119,9 @@ export class PaymentProcessor {
   ): Promise<boolean> {
     switch (eventType) {
       case AsaasEventType.PAYMENT_RECEIVED:
-        await this.paymentReceived(externalPaymentId);
-        return true;
+        return this.paymentReceived(externalPaymentId);
       case AsaasEventType.PAYMENT_REFUNDED:
-        await this.paymentRefunded(externalPaymentId);
-        return true;
+        return this.paymentRefunded(externalPaymentId);
       case AsaasEventType.PAYMENT_REFUND_DENIED:
         await this.paymentRefundDenied(externalPaymentId);
         return true;
@@ -119,8 +130,14 @@ export class PaymentProcessor {
     }
   }
 
-  private async paymentReceived(externalPaymentId: string): Promise<void> {
+  private async paymentReceived(externalPaymentId: string): Promise<boolean> {
     const payment = await this.asaas.getPayment(externalPaymentId);
+    if (!PAID_STATUSES.includes(payment.status)) {
+      this.logger.warn(
+        `Evento de recebimento ignorado: pagamento ${externalPaymentId} está ${payment.status} no Asaas.`,
+      );
+      return false;
+    }
     const amountCents = Math.round(payment.value * 100);
     const pixQrCodeId = payment.pixQrCodeId;
     const reservation = pixQrCodeId
@@ -144,7 +161,7 @@ export class PaymentProcessor {
       this.logger.warn(
         `Pagamento ${externalPaymentId} sem reserva correspondente registrado como órfão.`,
       );
-      return;
+      return true;
     }
 
     const decision = await this.prisma.$transaction((tx) =>
@@ -160,6 +177,7 @@ export class PaymentProcessor {
     if (decision.refund) {
       await this.requestRefund(externalPaymentId);
     }
+    return true;
   }
 
   private async decide(
@@ -175,6 +193,9 @@ export class PaymentProcessor {
       where: { externalPaymentId },
       select: { status: true },
     });
+    if (existing?.status === PaymentStatus.REFUND_REQUESTED) {
+      return { refund: true, notificationIds: [] };
+    }
     if (existing && existing.status !== PaymentStatus.ORPHAN) {
       return { refund: false, notificationIds: [] };
     }
@@ -295,6 +316,9 @@ export class PaymentProcessor {
       this.logger.error(
         `Falha ao solicitar o estorno do pagamento ${externalPaymentId}: ${errorMessage(error)}`,
       );
+      if (!isRefundRejection(error)) {
+        throw error;
+      }
       await this.prisma.payment.update({
         where: { externalPaymentId },
         data: { status: PaymentStatus.REFUND_FAILED },
@@ -302,7 +326,23 @@ export class PaymentProcessor {
     }
   }
 
-  private async paymentRefunded(externalPaymentId: string): Promise<void> {
+  private async paymentRefunded(externalPaymentId: string): Promise<boolean> {
+    const known = await this.prisma.payment.count({
+      where: { externalPaymentId },
+    });
+    if (!known) {
+      this.logger.warn(
+        `Estorno recebido para pagamento desconhecido ${externalPaymentId}.`,
+      );
+      return true;
+    }
+    const asaasPayment = await this.asaas.getPayment(externalPaymentId);
+    if (asaasPayment.status !== AsaasPaymentStatus.REFUNDED) {
+      this.logger.warn(
+        `Evento de estorno ignorado: pagamento ${externalPaymentId} está ${asaasPayment.status} no Asaas.`,
+      );
+      return false;
+    }
     const notificationIds = await this.prisma.$transaction(async (tx) => {
       const payment = await tx.payment.findUnique({
         where: { externalPaymentId },
@@ -314,9 +354,6 @@ export class PaymentProcessor {
         },
       });
       if (!payment) {
-        this.logger.warn(
-          `Estorno recebido para pagamento desconhecido ${externalPaymentId}.`,
-        );
         return [];
       }
       const { count } = await tx.payment.updateMany({
@@ -335,16 +372,17 @@ export class PaymentProcessor {
       ]);
     });
     await this.notifications.dispatch(notificationIds);
+    return true;
   }
 
   private async paymentRefundDenied(externalPaymentId: string): Promise<void> {
     const { count } = await this.prisma.payment.updateMany({
-      where: { externalPaymentId },
+      where: { externalPaymentId, status: PaymentStatus.REFUND_REQUESTED },
       data: { status: PaymentStatus.REFUND_FAILED },
     });
     if (count === 0) {
       this.logger.warn(
-        `Estorno negado para pagamento desconhecido ${externalPaymentId}.`,
+        `Estorno negado ignorado: pagamento ${externalPaymentId} desconhecido ou sem estorno pendente.`,
       );
     }
   }

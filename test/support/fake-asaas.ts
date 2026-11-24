@@ -20,7 +20,7 @@ export class FakeAsaasClient implements Pick<AsaasClient, keyof AsaasClient> {
   readonly payments = new Map<string, AsaasPayment>();
   failQrCreation = false;
   failGetPayment = false;
-  failRefund = false;
+  refundError: Error | null = null;
   private readonly tokenValidator = new AsaasClient(new EnvironmentService());
 
   createStaticPixQr(input: {
@@ -53,8 +53,8 @@ export class FakeAsaasClient implements Pick<AsaasClient, keyof AsaasClient> {
   }
 
   refundPayment(id: string): Promise<void> {
-    if (this.failRefund) {
-      return Promise.reject(new AsaasRequestError(400, 'Estorno negado'));
+    if (this.refundError) {
+      return Promise.reject(this.refundError);
     }
     this.refunded.push(id);
     return Promise.resolve();

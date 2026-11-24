@@ -5,6 +5,15 @@ import { EnvironmentService } from '../infrastructure/environment/environment.se
 const PIX_QR_EXPIRATION_SECONDS = 900;
 const REQUEST_TIMEOUT_MS = 10000;
 
+export const AsaasPaymentStatus = {
+  RECEIVED: 'RECEIVED',
+  CONFIRMED: 'CONFIRMED',
+  REFUNDED: 'REFUNDED',
+  REFUND_REQUESTED: 'REFUND_REQUESTED',
+  REFUND_IN_PROGRESS: 'REFUND_IN_PROGRESS',
+  PENDING: 'PENDING',
+} as const;
+
 export class AsaasRequestError extends Error {
   constructor(
     readonly status: number,

@@ -22,7 +22,7 @@ export class PaymentsQueue implements OnModuleDestroy {
       prefix: queuePrefix(environmentService),
       defaultJobOptions: {
         attempts: 5,
-        backoff: { type: 'exponential', delay: 5000 },
+        backoff: { type: 'exponential', delay: 60000 },
         removeOnComplete: true,
         removeOnFail: true,
       },
