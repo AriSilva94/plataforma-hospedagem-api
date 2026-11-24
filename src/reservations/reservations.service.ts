@@ -17,6 +17,7 @@ import {
 } from '../availability/availability-rules';
 import {
   GenderIdentity,
+  NotificationType,
   Prisma,
   ReservationActor,
   ReservationStatus,
@@ -24,6 +25,7 @@ import {
 import { PrismaService } from '../infrastructure/prisma/prisma.service';
 import { MediaService } from '../media/media.service';
 import { AsaasClient, StaticPixQr } from '../payments/asaas.client';
+import { NotificationsService } from '../notifications/notifications.service';
 import { listedRoomWhere } from '../properties/public-listing';
 import {
   hasListingPersonalData,
@@ -35,6 +37,7 @@ import {
   toReservationResponse,
 } from './reservation-response';
 import {
+  HOLD_GRACE_MINUTES,
   HOLDING_STATUSES,
   MAX_EXPIRED_HOLDS_PER_DAY,
   StayRejection,
@@ -48,6 +51,8 @@ type Guest = { id: string; genderIdentity: GenderIdentity | null };
 
 const MAX_INT = 2147483647;
 const QR_DESCRIPTION_MAX_LENGTH = 100;
+const MAINTENANCE_BATCH_SIZE = 100;
+const MINUTE_IN_MS = 60 * 1000;
 
 const toIsoDate = (value: Date): string => value.toISOString().slice(0, 10);
 
@@ -75,7 +80,107 @@ export class ReservationsService {
     private readonly prisma: PrismaService,
     private readonly mediaService: MediaService,
     private readonly asaas: AsaasClient,
+    private readonly notifications: NotificationsService,
   ) {}
+
+  async runMaintenance(now: Date = new Date()) {
+    const expired = await this.expireHolds(now);
+    const today = toDbDate(todayInSaoPaulo(now));
+    const checkedIn = await this.advance(
+      ReservationStatus.CONFIRMED,
+      ReservationStatus.CHECKED_IN,
+      { checkIn: { lte: today } },
+      { checkedInAt: now },
+    );
+    const checkedOut = await this.advance(
+      ReservationStatus.CHECKED_IN,
+      ReservationStatus.CHECKED_OUT,
+      { checkOut: { lte: today } },
+      { checkedOutAt: now },
+    );
+    return { expired, checkedIn, checkedOut };
+  }
+
+  private async advance(
+    from: ReservationStatus,
+    to: ReservationStatus,
+    when: Prisma.ReservationWhereInput,
+    data: Prisma.ReservationUpdateManyMutationInput,
+  ): Promise<number> {
+    const { count } = await this.prisma.reservation.updateMany({
+      where: { status: from, ...when },
+      data: { status: to, ...data },
+    });
+    return count;
+  }
+
+  private async expireHolds(now: Date): Promise<number> {
+    const due = await this.prisma.reservation.findMany({
+      where: {
+        status: ReservationStatus.AWAITING_PAYMENT,
+        holdExpiresAt: {
+          lte: new Date(now.getTime() - HOLD_GRACE_MINUTES * MINUTE_IN_MS),
+        },
+      },
+      orderBy: { holdExpiresAt: 'asc' },
+      take: MAINTENANCE_BATCH_SIZE,
+      select: {
+        id: true,
+        pixQrCodeId: true,
+        guestProfile: { select: { userId: true } },
+      },
+    });
+    let expired = 0;
+    for (const reservation of due) {
+      try {
+        if (await this.expire(reservation, now)) {
+          expired += 1;
+        }
+      } catch (error) {
+        this.logger.error(
+          `Falha ao expirar a reserva ${reservation.id}: ${errorMessage(error)}`,
+        );
+      }
+    }
+    return expired;
+  }
+
+  private async expire(
+    reservation: {
+      id: string;
+      pixQrCodeId: string | null;
+      guestProfile: { userId: string };
+    },
+    now: Date,
+  ): Promise<boolean> {
+    if (reservation.pixQrCodeId) {
+      await this.deleteQrQuietly(reservation.id, reservation.pixQrCodeId);
+    }
+    const notificationIds = await this.prisma.$transaction(async (tx) => {
+      const { count } = await tx.reservation.updateMany({
+        where: {
+          id: reservation.id,
+          status: ReservationStatus.AWAITING_PAYMENT,
+        },
+        data: { status: ReservationStatus.EXPIRED, expiredAt: now },
+      });
+      if (count !== 1) {
+        return null;
+      }
+      return this.notifications.notify(tx, [
+        {
+          userId: reservation.guestProfile.userId,
+          type: NotificationType.RESERVATION_EXPIRED,
+          reservationId: reservation.id,
+        },
+      ]);
+    });
+    if (!notificationIds) {
+      return false;
+    }
+    await this.notifications.dispatch(notificationIds);
+    return true;
+  }
 
   async create(userId: string, dto: CreateReservationDto) {
     if (!isValidIsoDate(dto.checkIn) || !isValidIsoDate(dto.checkOut)) {

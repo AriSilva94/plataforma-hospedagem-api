@@ -17,6 +17,7 @@ export class FakeAsaasClient implements Pick<AsaasClient, keyof AsaasClient> {
   readonly qrCodes = new Map<string, CreatedQr>();
   readonly deleted: string[] = [];
   readonly refunded: string[] = [];
+  readonly failDeleteIds = new Set<string>();
   readonly payments = new Map<string, AsaasPayment>();
   failQrCreation = false;
   failGetPayment = false;
@@ -38,6 +39,9 @@ export class FakeAsaasClient implements Pick<AsaasClient, keyof AsaasClient> {
   }
 
   deleteStaticPixQr(id: string): Promise<void> {
+    if (this.failDeleteIds.has(id)) {
+      return Promise.reject(new AsaasRequestError(503, 'Asaas indisponível'));
+    }
     this.deleted.push(id);
     return Promise.resolve();
   }
