@@ -6,6 +6,7 @@ import {
   HOLDING_STATUSES,
   holdExpiresAt,
   holdReleaseAt,
+  holdReleaseCutoff,
   nightsBetween,
   stayRejection,
 } from './reservation-rules';
@@ -97,6 +98,17 @@ describe('reservation-rules', () => {
     expect(holdReleaseAt(expires).toISOString()).toBe(
       '2026-12-01T12:20:00.000Z',
     );
+  });
+
+  it('derives the release cutoff consistently with holdReleaseAt', () => {
+    const now = new Date('2026-12-01T12:20:00Z');
+    const cutoff = holdReleaseCutoff(now);
+
+    expect(cutoff.toISOString()).toBe('2026-12-01T12:15:00.000Z');
+    [4, 5, 6].forEach((minutesAgo) => {
+      const expires = new Date(now.getTime() - minutesAgo * 60 * 1000);
+      expect(expires <= cutoff).toBe(holdReleaseAt(expires) <= now);
+    });
   });
 
   it('lists holding statuses', () => {

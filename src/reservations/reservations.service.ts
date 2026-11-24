@@ -37,11 +37,11 @@ import {
   toReservationResponse,
 } from './reservation-response';
 import {
-  HOLD_GRACE_MINUTES,
   HOLDING_STATUSES,
   MAX_EXPIRED_HOLDS_PER_DAY,
   StayRejection,
   holdExpiresAt,
+  holdReleaseCutoff,
   nightsBetween,
   stayRejection,
 } from './reservation-rules';
@@ -52,7 +52,6 @@ type Guest = { id: string; genderIdentity: GenderIdentity | null };
 const MAX_INT = 2147483647;
 const QR_DESCRIPTION_MAX_LENGTH = 100;
 const MAINTENANCE_BATCH_SIZE = 100;
-const MINUTE_IN_MS = 60 * 1000;
 
 const toIsoDate = (value: Date): string => value.toISOString().slice(0, 10);
 
@@ -119,7 +118,7 @@ export class ReservationsService {
       where: {
         status: ReservationStatus.AWAITING_PAYMENT,
         holdExpiresAt: {
-          lte: new Date(now.getTime() - HOLD_GRACE_MINUTES * MINUTE_IN_MS),
+          lte: holdReleaseCutoff(now),
         },
       },
       orderBy: { holdExpiresAt: 'asc' },
@@ -178,7 +177,13 @@ export class ReservationsService {
     if (!notificationIds) {
       return false;
     }
-    await this.notifications.dispatch(notificationIds);
+    try {
+      await this.notifications.dispatch(notificationIds);
+    } catch (error) {
+      this.logger.error(
+        `Falha ao enfileirar a notificação da reserva ${reservation.id}: ${errorMessage(error)}`,
+      );
+    }
     return true;
   }
 

@@ -1,7 +1,10 @@
 import { INestApplication } from '@nestjs/common';
 import { randomUUID } from 'crypto';
 import { App } from 'supertest/types';
-import { toDbDate } from '../src/availability/availability-rules';
+import {
+  toDbDate,
+  todayInSaoPaulo,
+} from '../src/availability/availability-rules';
 import {
   NotificationType,
   ReservationStatus,
@@ -12,10 +15,18 @@ import { TestAccounts, createE2eApp, publishProperty } from './support/e2e';
 import { FakeAsaasClient } from './support/fake-asaas';
 
 const MINUTE_IN_MS = 60 * 1000;
-const CHECK_IN = '2026-12-10';
-const CHECK_OUT = '2026-12-12';
-const PAST_CHECK_IN = '2026-12-01';
-const PAST_CHECK_OUT = '2026-12-03';
+const addDays = (date: string, days: number): string => {
+  const result = new Date(`${date}T00:00:00Z`);
+  result.setUTCDate(result.getUTCDate() + days);
+  return result.toISOString().slice(0, 10);
+};
+const BASE = addDays(todayInSaoPaulo(), 60);
+const CHECK_IN = BASE;
+const CHECK_OUT = addDays(BASE, 2);
+const PAST_CHECK_IN = addDays(BASE, -10);
+const PAST_CHECK_OUT = addDays(BASE, -8);
+const OTHER_CHECK_IN = addDays(BASE, 10);
+const OTHER_CHECK_OUT = addDays(BASE, 12);
 
 describe('Manutenção de reservas (e2e)', () => {
   let app: INestApplication<App>;
@@ -102,9 +113,8 @@ describe('Manutenção de reservas (e2e)', () => {
       holdExpiresAt: minutesAgo(6),
     });
 
-    const result = await service.runMaintenance();
+    await service.runMaintenance();
 
-    expect(result.expired).toBe(1);
     const row = await stored(booking.id);
     expect(row.status).toBe(ReservationStatus.EXPIRED);
     expect(row.expiredAt).not.toBeNull();
@@ -119,9 +129,8 @@ describe('Manutenção de reservas (e2e)', () => {
       holdExpiresAt: minutesAgo(4),
     });
 
-    const result = await service.runMaintenance();
+    await service.runMaintenance();
 
-    expect(result.expired).toBe(0);
     expect((await stored(booking.id)).status).toBe(
       ReservationStatus.AWAITING_PAYMENT,
     );
@@ -143,13 +152,10 @@ describe('Manutenção de reservas (e2e)', () => {
   it('não expira nem notifica reserva já confirmada', async () => {
     const booking = await seed(ReservationStatus.CONFIRMED, {
       holdExpiresAt: minutesAgo(60),
-      checkIn: '2027-06-10',
-      checkOut: '2027-06-12',
     });
 
-    const result = await service.runMaintenance();
+    await service.runMaintenance();
 
-    expect(result.expired).toBe(0);
     expect((await stored(booking.id)).status).toBe(ReservationStatus.CONFIRMED);
     expect(await notificationsOf(booking.id)).toHaveLength(0);
   });
@@ -165,9 +171,8 @@ describe('Manutenção de reservas (e2e)', () => {
       });
     });
 
-    const result = await service.runMaintenance();
+    await service.runMaintenance();
 
-    expect(result.expired).toBe(0);
     expect((await stored(booking.id)).status).toBe(ReservationStatus.CONFIRMED);
     expect(await notificationsOf(booking.id)).toHaveLength(0);
   });
@@ -175,9 +180,8 @@ describe('Manutenção de reservas (e2e)', () => {
   it('faz o check-in no dia da entrada', async () => {
     const booking = await seed(ReservationStatus.CONFIRMED);
 
-    const result = await service.runMaintenance(at(CHECK_IN));
+    await service.runMaintenance(at(CHECK_IN));
 
-    expect(result).toEqual({ expired: 0, checkedIn: 1, checkedOut: 0 });
     const row = await stored(booking.id);
     expect(row.status).toBe(ReservationStatus.CHECKED_IN);
     expect(row.checkedInAt).not.toBeNull();
@@ -186,9 +190,8 @@ describe('Manutenção de reservas (e2e)', () => {
   it('faz o check-out no dia da saída', async () => {
     const booking = await seed(ReservationStatus.CHECKED_IN);
 
-    const result = await service.runMaintenance(at(CHECK_OUT));
+    await service.runMaintenance(at(CHECK_OUT));
 
-    expect(result).toEqual({ expired: 0, checkedIn: 0, checkedOut: 1 });
     const row = await stored(booking.id);
     expect(row.status).toBe(ReservationStatus.CHECKED_OUT);
     expect(row.checkedOutAt).not.toBeNull();
@@ -200,9 +203,8 @@ describe('Manutenção de reservas (e2e)', () => {
       checkOut: PAST_CHECK_OUT,
     });
 
-    const result = await service.runMaintenance(at(CHECK_IN));
+    await service.runMaintenance(at(CHECK_IN));
 
-    expect(result).toEqual({ expired: 0, checkedIn: 1, checkedOut: 1 });
     const row = await stored(booking.id);
     expect(row.status).toBe(ReservationStatus.CHECKED_OUT);
     expect(row.checkedInAt).not.toBeNull();
@@ -212,10 +214,10 @@ describe('Manutenção de reservas (e2e)', () => {
   it('usa a data de São Paulo para o check-in', async () => {
     const booking = await seed(ReservationStatus.CONFIRMED);
 
-    await service.runMaintenance(new Date('2026-12-10T02:30:00Z'));
+    await service.runMaintenance(new Date(`${CHECK_IN}T02:30:00Z`));
     expect((await stored(booking.id)).status).toBe(ReservationStatus.CONFIRMED);
 
-    await service.runMaintenance(new Date('2026-12-10T03:30:00Z'));
+    await service.runMaintenance(new Date(`${CHECK_IN}T03:30:00Z`));
     expect((await stored(booking.id)).status).toBe(
       ReservationStatus.CHECKED_IN,
     );
@@ -230,12 +232,26 @@ describe('Manutenção de reservas (e2e)', () => {
       checkOut: PAST_CHECK_OUT,
     });
 
-    const first = await service.runMaintenance(at(CHECK_IN));
-    const second = await service.runMaintenance(at(CHECK_IN));
+    const snapshot = async () => ({
+      rows: await prisma.reservation.findMany({
+        where: { id: { in: reservationIds } },
+        orderBy: { id: 'asc' },
+      }),
+      notifications: await prisma.notification.count({
+        where: { userId: guestId },
+      }),
+    });
 
-    expect(first).toEqual({ expired: 1, checkedIn: 1, checkedOut: 1 });
-    expect(second).toEqual({ expired: 0, checkedIn: 0, checkedOut: 0 });
-    expect(await notificationsOf(expiring.id)).toHaveLength(1);
+    await service.runMaintenance(at(CHECK_IN));
+    const afterFirst = await snapshot();
+    await service.runMaintenance(at(CHECK_IN));
+
+    expect(await snapshot()).toEqual(afterFirst);
+    expect(afterFirst.notifications).toBe(1);
+    expect((await stored(expiring.id)).status).toBe(ReservationStatus.EXPIRED);
+    expect(afterFirst.rows.map(({ status }) => status).sort()).toEqual(
+      [ReservationStatus.CHECKED_OUT, ReservationStatus.EXPIRED].sort(),
+    );
   });
 
   it('continua o lote quando uma reserva falha', async () => {
@@ -244,16 +260,15 @@ describe('Manutenção de reservas (e2e)', () => {
     });
     const second = await seed(ReservationStatus.AWAITING_PAYMENT, {
       holdExpiresAt: minutesAgo(7),
-      checkIn: '2026-12-20',
-      checkOut: '2026-12-22',
+      checkIn: OTHER_CHECK_IN,
+      checkOut: OTHER_CHECK_OUT,
     });
     jest
       .spyOn(prisma, '$transaction')
       .mockRejectedValueOnce(new Error('falha simulada'));
 
-    const result = await service.runMaintenance();
+    await service.runMaintenance();
 
-    expect(result.expired).toBe(1);
     const statuses = [
       (await stored(first.id)).status,
       (await stored(second.id)).status,

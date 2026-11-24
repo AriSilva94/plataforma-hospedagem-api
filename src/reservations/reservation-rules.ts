@@ -76,6 +76,9 @@ export const holdExpiresAt = (now: Date): Date =>
 export const holdReleaseAt = (holdExpiresAt: Date): Date =>
   new Date(holdExpiresAt.getTime() + HOLD_GRACE_MINUTES * MINUTE_IN_MS);
 
+export const holdReleaseCutoff = (now: Date): Date =>
+  new Date(now.getTime() - HOLD_GRACE_MINUTES * MINUTE_IN_MS);
+
 export const canGuestCancel = (status: ReservationStatus): boolean =>
   status === ReservationStatus.AWAITING_PAYMENT ||
   status === ReservationStatus.CONFIRMED;
