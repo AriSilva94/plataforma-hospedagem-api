@@ -56,7 +56,7 @@ type Client = Prisma.TransactionClient;
 type Guest = { id: string; genderIdentity: GenderIdentity | null };
 
 const MAX_INT = 2147483647;
-const QR_DESCRIPTION_MAX_LENGTH = 100;
+const QR_DESCRIPTION_MAX_LENGTH = 37;
 const MAINTENANCE_BATCH_SIZE = 100;
 const RESERVATION_LIST_LIMIT = 200;
 

@@ -32,6 +32,14 @@ export class FakeAsaasClient implements Pick<AsaasClient, keyof AsaasClient> {
     if (this.failQrCreation) {
       return Promise.reject(new AsaasRequestError(500, 'Asaas indisponível'));
     }
+    if (input.description.length > 37) {
+      return Promise.reject(
+        new AsaasRequestError(
+          400,
+          'A descrição deste QR Code não deve ultrapassar 37 caracteres.',
+        ),
+      );
+    }
     const id = `qr-${randomUUID()}`;
     const qr = { id, payload: `pix-payload-${id}`, encodedImage: 'aW1hZ2Vt' };
     this.qrCodes.set(id, { ...qr, ...input });
