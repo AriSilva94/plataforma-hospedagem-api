@@ -3,9 +3,11 @@ import request from 'supertest';
 import { App } from 'supertest/types';
 import {
   availabilityWindowEnd,
+  toDbDate,
   todayInSaoPaulo,
   weekdayOf,
 } from '../src/availability/availability-rules';
+import { ReservationStatus } from '../src/generated/prisma/client';
 import { PrismaService } from '../src/infrastructure/prisma/prisma.service';
 import { TestAccounts, createE2eApp, publishProperty } from './support/e2e';
 
@@ -55,6 +57,8 @@ describe('Disponibilidade do quarto (e2e)', () => {
       windowEnd,
       blockedWeekdays: [0],
       blockedDates: [monday],
+      heldDates: [],
+      reservedDates: [],
     };
     expect(saved.body).toEqual(expected);
     const read = await http()
@@ -144,6 +148,8 @@ describe('Disponibilidade do quarto (e2e)', () => {
       windowEnd,
       blockedWeekdays: [],
       blockedDates: [blockedDate],
+      heldDates: [],
+      reservedDates: [],
     });
     await http().get('/rooms/featured').expect(200);
 
@@ -153,6 +159,68 @@ describe('Disponibilidade do quarto (e2e)', () => {
       .send({ status: 'UNAVAILABLE' })
       .expect(200);
     await http().get(`/rooms/${roomId}/availability`).expect(404);
+  });
+
+  it('informa noites em espera e reservadas sem dados do hóspede', async () => {
+    const cookie = await owner();
+    const { roomId } = await publishProperty(app, cookie);
+    const guest = await accounts.create(['GUEST'], 'Hóspede de teste');
+    const { id: guestProfileId } = await prisma.guestProfile.findUniqueOrThrow({
+      where: { userId: guest.id },
+    });
+    const seed = (status: ReservationStatus, from: number, to: number) =>
+      prisma.reservation.create({
+        data: {
+          roomId,
+          guestProfileId,
+          status,
+          checkIn: toDbDate(addDays(today, from)),
+          checkOut: toDbDate(addDays(today, to)),
+          guests: 1,
+          nightlyPriceCents: 15000,
+          totalCents: 15000 * (to - from),
+          holdExpiresAt: new Date(),
+        },
+      });
+    const windowDays = Math.round(
+      (Date.parse(windowEnd) - Date.parse(today)) / 86_400_000,
+    );
+    await seed(ReservationStatus.AWAITING_PAYMENT, 2, 4);
+    await seed(ReservationStatus.CONFIRMED, 10, 12);
+    await seed(ReservationStatus.CHECKED_IN, 12, 13);
+    await seed(ReservationStatus.CANCELLED, 20, 22);
+    await seed(ReservationStatus.EXPIRED, 22, 24);
+    await seed(ReservationStatus.CHECKED_OUT, -5, -3);
+    await seed(ReservationStatus.CHECKED_IN, -1, 1);
+    await seed(ReservationStatus.CONFIRMED, windowDays - 1, windowDays + 3);
+
+    const expected = {
+      heldDates: [addDays(today, 2), addDays(today, 3)],
+      reservedDates: [
+        today,
+        addDays(today, 10),
+        addDays(today, 11),
+        addDays(today, 12),
+        addDays(windowEnd, -1),
+        windowEnd,
+      ],
+    };
+    const asOwner = await http()
+      .get(url(roomId))
+      .set('Cookie', cookie)
+      .expect(200);
+    const asPublic = await http()
+      .get(`/rooms/${roomId}/availability`)
+      .expect(200);
+    expect(asOwner.body).toMatchObject(expected);
+    expect(asPublic.body).toEqual({
+      today,
+      windowEnd,
+      blockedWeekdays: [],
+      blockedDates: [],
+      ...expected,
+    });
+    expect(JSON.stringify(asPublic.body)).not.toContain(guest.email);
   });
 
   afterAll(async () => {

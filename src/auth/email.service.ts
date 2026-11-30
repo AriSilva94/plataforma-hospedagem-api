@@ -86,6 +86,10 @@ export class EmailService implements OnApplicationShutdown {
     );
   }
 
+  async sendMessage(email: string, message: EmailMessage): Promise<void> {
+    await this.send(email, message);
+  }
+
   private frontendUrl(path: string): URL {
     return new URL(path, this.environmentService.getOrThrow('FRONTEND_URL'));
   }

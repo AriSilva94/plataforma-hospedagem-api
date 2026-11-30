@@ -15,6 +15,9 @@ import { REDIS_CLIENT, RedisModule } from './infrastructure/redis/redis.module';
 import { ClientIpThrottlerGuard } from './infrastructure/throttling/client-ip-throttler.guard';
 import { RedisThrottlerStorage } from './infrastructure/redis/redis-throttler.storage';
 import { PropertiesModule } from './properties/properties.module';
+import { NotificationsModule } from './notifications/notifications.module';
+import { PaymentsModule } from './payments/payments.module';
+import { ReservationsModule } from './reservations/reservations.module';
 import { RoomsModule } from './rooms/rooms.module';
 import { UsersModule } from './users/users.module';
 
@@ -48,6 +51,9 @@ import { UsersModule } from './users/users.module';
     AdminModule,
     FavoritesModule,
     LocationsModule,
+    ReservationsModule,
+    NotificationsModule,
+    PaymentsModule,
   ],
   controllers: [AppController],
   providers: [{ provide: APP_GUARD, useClass: ClientIpThrottlerGuard }],

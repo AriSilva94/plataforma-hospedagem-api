@@ -303,6 +303,55 @@ describe('Story de destaque do quarto (e2e)', () => {
     await http().post(`/owner/rooms/${roomId}/story/media`).expect(401);
   });
 
+  it('lista os quartos do dono com o status do story de cada um', async () => {
+    const owner = await accounts.create();
+    const stranger = await accounts.create();
+    const admin = await accounts.createAdmin();
+    const { roomId } = await publishProperty(app, owner.cookie);
+    type OwnedStory = {
+      roomId: string;
+      storyMediaCount: number;
+      storyStatus: string;
+      storyRejectedReason: string | null;
+    };
+    const owned = async (cookie: string) =>
+      (
+        await http()
+          .get('/owner/rooms/stories')
+          .set('Cookie', cookie)
+          .expect(200)
+      ).body as { items: OwnedStory[] };
+    const mine = async () =>
+      (await owned(owner.cookie)).items.find((item) => item.roomId === roomId);
+
+    expect(await mine()).toMatchObject({ storyMediaCount: 0 });
+
+    await upload(owner.cookie, roomId, png, 'a.png').expect(201);
+    expect(await mine()).toMatchObject({
+      storyMediaCount: 1,
+      storyStatus: 'PENDING',
+    });
+
+    await http()
+      .put(`/admin/rooms/${roomId}/story/rejected`)
+      .set('Cookie', admin)
+      .send({ reason: 'Imagem fora do padrão.' })
+      .expect(200);
+    expect(await mine()).toMatchObject({
+      storyStatus: 'REJECTED',
+      storyRejectedReason: 'Imagem fora do padrão.',
+    });
+
+    await http()
+      .put(`/admin/rooms/${roomId}/story/approved`)
+      .set('Cookie', admin)
+      .expect(200);
+    expect(await mine()).toMatchObject({ storyStatus: 'APPROVED' });
+
+    expect((await owned(stranger.cookie)).items).toEqual([]);
+    await http().get('/owner/rooms/stories').expect(401);
+  });
+
   it('exibe na home somente story aprovado de quarto com destaque ativo', async () => {
     const owner = await accounts.create();
     const admin = await accounts.createAdmin();

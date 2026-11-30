@@ -1,4 +1,5 @@
 import {
+  ConflictException,
   Injectable,
   NotFoundException,
   UnprocessableEntityException,
@@ -16,6 +17,7 @@ import {
   UploadedMediaFile,
   nextPosition,
 } from '../media/media.service';
+import { HOLDING_STATUSES } from '../reservations/reservation-rules';
 import { PropertiesService } from '../properties/properties.service';
 import { RoomRankingService } from '../ranking/room-ranking.service';
 import { CreateRoomDto } from './dto/create-room.dto';
@@ -151,6 +153,12 @@ export class RoomsService {
         userId,
         roomId,
       );
+      if (
+        dto.status === RoomStatus.UNAVAILABLE ||
+        dto.status === RoomStatus.INACTIVE
+      ) {
+        await this.assertNoHoldingReservations(transaction, roomId);
+      }
       const { beds, ...fields } = dto;
       await transaction.room.update({
         where: { id: roomId },
@@ -168,22 +176,54 @@ export class RoomsService {
     return this.get(userId, roomId);
   }
 
-  async remove(userId: string, roomId: string): Promise<void> {
-    const storageKeys = await this.prisma.$transaction(async (transaction) => {
+  async remove(userId: string, roomId: string): Promise<{ archived: boolean }> {
+    const result = await this.prisma.$transaction(async (transaction) => {
       const property = await this.lockOwnedRoomProperty(
         transaction,
         userId,
         roomId,
       );
+      await this.assertNoHoldingReservations(transaction, roomId);
+      if (await transaction.reservation.count({ where: { roomId } })) {
+        await transaction.room.update({
+          where: { id: roomId },
+          data: { status: RoomStatus.INACTIVE },
+        });
+        await this.propertiesService.assertListedComplete(
+          transaction,
+          property,
+        );
+        return { archived: true, storageKeys: [] };
+      }
       const media = await transaction.roomMedia.findMany({
         where: { roomId },
         select: { storageKey: true },
       });
       await transaction.room.delete({ where: { id: roomId } });
       await this.propertiesService.assertListedComplete(transaction, property);
-      return media.map((item) => item.storageKey);
+      return {
+        archived: false,
+        storageKeys: media.map((item) => item.storageKey),
+      };
     });
-    await this.mediaService.removeQuietly(storageKeys);
+    await this.mediaService.removeQuietly(result.storageKeys);
+    return { archived: result.archived };
+  }
+
+  private async assertNoHoldingReservations(
+    transaction: Transaction,
+    roomId: string,
+  ) {
+    await transaction.$queryRaw`
+      SELECT id FROM rooms WHERE id = ${roomId}::uuid FOR UPDATE`;
+    const holding = await transaction.reservation.count({
+      where: { roomId, status: { in: HOLDING_STATUSES } },
+    });
+    if (holding > 0) {
+      throw new ConflictException(
+        'Este quarto tem reservas em andamento ou futuras. Cancele-as antes de alterar a disponibilidade.',
+      );
+    }
   }
 
   async addMedia(

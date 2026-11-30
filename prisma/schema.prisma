@@ -44,6 +44,7 @@ model User {
   passwordResetTokens    PasswordResetToken[]
   emailVerificationToken EmailVerificationToken?
   favorites              Favorite[]
+  notifications          Notification[]
   storyViews             RoomStoryView[]
   avatarKey              String?                 @map("avatar_key")
   createdAt              DateTime                @default(now()) @map("created_at")
@@ -57,6 +58,7 @@ model GuestProfile {
   userId         String          @unique @map("user_id") @db.Uuid
   user           User            @relation(fields: [userId], references: [id], onDelete: Cascade)
   genderIdentity GenderIdentity? @map("gender_identity")
+  reservations   Reservation[]
   createdAt      DateTime        @default(now()) @map("created_at")
   updatedAt      DateTime        @updatedAt @map("updated_at")
 
@@ -368,6 +370,7 @@ model Room {
   storyViews                 RoomStoryView[]
   favorites                  Favorite[]
   blockedDates               RoomBlockedDate[]
+  reservations               Reservation[]
   createdAt                  DateTime               @default(now()) @map("created_at")
   updatedAt                  DateTime               @updatedAt @map("updated_at")
 
@@ -455,4 +458,119 @@ model RoomStoryView {
   @@unique([roomId, userId, storyApprovedAt])
   @@index([userId])
   @@map("room_story_views")
+}
+
+enum ReservationStatus {
+  AWAITING_PAYMENT
+  CONFIRMED
+  CHECKED_IN
+  CHECKED_OUT
+  EXPIRED
+  CANCELLED
+}
+
+enum ReservationActor {
+  GUEST
+  OWNER
+  SYSTEM
+}
+
+enum PaymentStatus {
+  RECEIVED
+  REFUND_REQUESTED
+  REFUNDED
+  REFUND_FAILED
+  ORPHAN
+}
+
+enum WebhookEventStatus {
+  RECEIVED
+  PROCESSED
+  IGNORED
+  FAILED
+}
+
+enum NotificationType {
+  RESERVATION_CONFIRMED
+  RESERVATION_RECEIVED
+  RESERVATION_EXPIRED
+  RESERVATION_CANCELLED
+  PAYMENT_REFUNDED
+}
+
+model Reservation {
+  id                String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  roomId            String            @map("room_id") @db.Uuid
+  room              Room              @relation(fields: [roomId], references: [id], onDelete: Restrict)
+  guestProfileId    String            @map("guest_profile_id") @db.Uuid
+  guestProfile      GuestProfile      @relation(fields: [guestProfileId], references: [id], onDelete: Restrict)
+  status            ReservationStatus
+  checkIn           DateTime          @map("check_in") @db.Date
+  checkOut          DateTime          @map("check_out") @db.Date
+  guests            Int
+  nightlyPriceCents Int               @map("nightly_price_cents")
+  totalCents        Int               @map("total_cents")
+  holdExpiresAt     DateTime          @map("hold_expires_at")
+  pixQrCodeId       String?           @unique @map("pix_qr_code_id")
+  pixPayload        String?           @map("pix_payload")
+  pixEncodedImage   String?           @map("pix_encoded_image")
+  confirmedAt       DateTime?         @map("confirmed_at")
+  checkedInAt       DateTime?         @map("checked_in_at")
+  checkedOutAt      DateTime?         @map("checked_out_at")
+  expiredAt         DateTime?         @map("expired_at")
+  cancelledAt       DateTime?         @map("cancelled_at")
+  cancelledBy       ReservationActor? @map("cancelled_by")
+  cancelReason      String?           @map("cancel_reason")
+  payments          Payment[]
+  notifications     Notification[]
+  createdAt         DateTime          @default(now()) @map("created_at")
+  updatedAt         DateTime          @updatedAt @map("updated_at")
+
+  @@index([roomId, status])
+  @@index([guestProfileId, createdAt(sort: Desc)])
+  @@index([status, holdExpiresAt])
+  @@map("reservations")
+}
+
+model Payment {
+  id                String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  reservationId     String?       @map("reservation_id") @db.Uuid
+  reservation       Reservation?  @relation(fields: [reservationId], references: [id], onDelete: Restrict)
+  externalPaymentId String        @unique @map("external_payment_id")
+  pixQrCodeId       String?       @map("pix_qr_code_id")
+  amountCents       Int           @map("amount_cents")
+  status            PaymentStatus
+  refundReason      String?       @map("refund_reason")
+  createdAt         DateTime      @default(now()) @map("created_at")
+  updatedAt         DateTime      @updatedAt @map("updated_at")
+
+  @@map("payments")
+}
+
+model ProcessedWebhookEvent {
+  id                String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  provider          String
+  externalEventId   String             @unique @map("external_event_id")
+  eventType         String             @map("event_type")
+  externalPaymentId String?            @map("external_payment_id")
+  status            WebhookEventStatus
+  error             String?
+  receivedAt        DateTime           @default(now()) @map("received_at")
+  processedAt       DateTime?          @map("processed_at")
+
+  @@map("processed_webhook_events")
+}
+
+model Notification {
+  id            String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId        String           @map("user_id") @db.Uuid
+  user          User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type          NotificationType
+  reservationId String?          @map("reservation_id") @db.Uuid
+  reservation   Reservation?     @relation(fields: [reservationId], references: [id], onDelete: Cascade)
+  readAt        DateTime?        @map("read_at")
+  createdAt     DateTime         @default(now()) @map("created_at")
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@map("notifications")
 }

@@ -10,7 +10,9 @@ import { PasswordService } from '../../src/auth/password.service';
 import { TokenService } from '../../src/auth/token.service';
 import { PrismaService } from '../../src/infrastructure/prisma/prisma.service';
 import { MediaObject, MediaStorage } from '../../src/media/media-storage';
+import { AsaasClient } from '../../src/payments/asaas.client';
 import { UsersService } from '../../src/users/users.service';
+import { FakeAsaasClient } from './fake-asaas';
 
 type Body = Record<string, unknown>;
 type ProfileRole = 'GUEST' | 'OWNER';
@@ -68,15 +70,18 @@ export const roomInput = {
 
 export async function createE2eApp(
   storage: InMemoryMediaStorage = new InMemoryMediaStorage(),
+  asaas: FakeAsaasClient = new FakeAsaasClient(),
 ) {
   const module = await Test.createTestingModule({ imports: [AppModule] })
     .overrideProvider(MediaStorage)
     .useValue(storage)
+    .overrideProvider(AsaasClient)
+    .useValue(asaas)
     .compile();
   const app = module.createNestApplication<INestApplication<App>>();
   configureApplication(app);
   await app.init();
-  return { app, prisma: app.get(PrismaService), storage };
+  return { app, prisma: app.get(PrismaService), storage, asaas };
 }
 
 export async function createVerifiedAccount(
@@ -150,6 +155,23 @@ export class TestAccounts {
 
   async removeAll(): Promise<void> {
     const prisma = this.app.get(PrismaService);
+    const reservations = {
+      OR: [
+        { guestProfile: { userId: { in: this.userIds } } },
+        {
+          room: {
+            property: { ownerProfile: { userId: { in: this.userIds } } },
+          },
+        },
+      ],
+    };
+    await prisma.notification.deleteMany({
+      where: {
+        OR: [{ userId: { in: this.userIds } }, { reservation: reservations }],
+      },
+    });
+    await prisma.payment.deleteMany({ where: { reservation: reservations } });
+    await prisma.reservation.deleteMany({ where: reservations });
     await prisma.property.deleteMany({
       where: { ownerProfile: { userId: { in: this.userIds } } },
     });

@@ -3,7 +3,12 @@ import {
   NotFoundException,
   UnprocessableEntityException,
 } from '@nestjs/common';
-import { MediaType, Prisma, RoomStoryStatus } from '../generated/prisma/client';
+import {
+  MediaType,
+  Prisma,
+  RoomStatus,
+  RoomStoryStatus,
+} from '../generated/prisma/client';
 import { PrismaService } from '../infrastructure/prisma/prisma.service';
 import {
   MediaService,
@@ -14,7 +19,7 @@ import { listedRoomWhere } from '../properties/public-listing';
 import { PropertiesService } from '../properties/properties.service';
 import { MAX_ROOM_STORY_MEDIA } from './room-catalog';
 import { activeFeaturingWhere } from './room-featuring';
-import { activeStoryWhere } from './room-story';
+import { activeStoryWhere, storyExpiresAt } from './room-story';
 
 const PUBLIC_STORIES_LIMIT = 20;
 
@@ -75,6 +80,43 @@ export class RoomStoryService {
           type: media.type,
           url: this.mediaService.publicUrl(media.storageKey),
         })),
+      })),
+    };
+  }
+
+  async listOwned(userId: string) {
+    const rooms = await this.prisma.room.findMany({
+      where: {
+        property: { ownerProfile: { userId } },
+        status: { not: RoomStatus.INACTIVE },
+      },
+      orderBy: [{ property: { title: 'asc' } }, { createdAt: 'asc' }],
+      select: {
+        id: true,
+        title: true,
+        storyStatus: true,
+        storyRejectedReason: true,
+        storyApprovedAt: true,
+        property: { select: { id: true, title: true } },
+        media: {
+          orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
+          take: 1,
+        },
+        _count: { select: { storyMedia: true } },
+      },
+    });
+
+    return {
+      items: rooms.map((room) => ({
+        roomId: room.id,
+        title: room.title,
+        propertyId: room.property.id,
+        propertyTitle: room.property.title,
+        ...this.mediaService.cover(room.media),
+        storyMediaCount: room._count.storyMedia,
+        storyStatus: room.storyStatus,
+        storyRejectedReason: room.storyRejectedReason,
+        storyExpiresAt: storyExpiresAt(room),
       })),
     };
   }
