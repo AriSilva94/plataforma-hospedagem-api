@@ -74,7 +74,7 @@ function toReservationFields(
       propertyTitle: room.property.title,
       city: room.property.city,
       state: room.property.state,
-      coverUrl: mediaService.cover(room.media, room.property.media).coverUrl,
+      ...mediaService.cover(room.media, room.property.media),
     },
     cancelledBy: reservation.cancelledBy,
     cancelReason: reservation.cancelReason,
