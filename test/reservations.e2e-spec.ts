@@ -138,6 +138,34 @@ describe('Reservas (e2e)', () => {
     expect(stored.pixQrCodeId).toBe(qr?.id);
   });
 
+  it('gera o PIX quando o título do quarto é longo', async () => {
+    const account = await guest();
+    const original = await prisma.room.findUniqueOrThrow({
+      where: { id: otherRoomId },
+    });
+    await prisma.room.update({
+      where: { id: otherRoomId },
+      data: { title: 'Suíte master com varanda e vista para o mar' },
+    });
+
+    try {
+      const response = await reserve(account, day(40), day(42), {
+        roomId: otherRoomId,
+      });
+
+      expect(response.status).toBe(201);
+      const qr = [...asaas.qrCodes.values()].find(
+        (code) => code.reservationId === (response.body as ReservationBody).id,
+      );
+      expect(qr?.description).toBe('Reserva Suíte master com varanda e vi');
+    } finally {
+      await prisma.room.update({
+        where: { id: otherRoomId },
+        data: { title: original.title },
+      });
+    }
+  });
+
   it('exige autenticação', async () => {
     await http()
       .post('/reservations')
