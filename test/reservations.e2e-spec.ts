@@ -8,6 +8,7 @@ import {
 } from '../src/availability/availability-rules';
 import {
   GenderIdentity,
+  MediaType,
   Prisma,
   ReservationActor,
   ReservationStatus,
@@ -119,6 +120,7 @@ describe('Reservas (e2e)', () => {
         city: 'São Paulo',
         state: 'SP',
         coverUrl: expect.stringContaining('https://media.test/') as string,
+        coverType: MediaType.IMAGE,
       },
     });
     const qr = [...asaas.qrCodes.values()].find(
