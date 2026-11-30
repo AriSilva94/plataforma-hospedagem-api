@@ -53,6 +53,11 @@ export class RoomsController {
     return this.roomsService.summary(user.id);
   }
 
+  @Get('rooms/stories')
+  listStories(@CurrentUser() user: User) {
+    return this.roomStoryService.listOwned(user.id);
+  }
+
   @Get('rooms/:roomId')
   get(
     @CurrentUser() user: User,
