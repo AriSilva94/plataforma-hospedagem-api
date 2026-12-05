@@ -56,6 +56,9 @@ import {
 } from './reservation-rules';
 
 type Client = Prisma.TransactionClient;
+
+const PAYMENT_ACCOUNT_DISCONNECTED_REASON =
+  'O proprietário desconectou a conta de recebimento.';
 type Guest = {
   id: string;
   genderIdentity: GenderIdentity | null;
@@ -387,6 +390,42 @@ export class ReservationsService {
     return this.get(userId, id);
   }
 
+  async disconnectPaymentAccount(userId: string): Promise<void> {
+    const connectionId = await this.ownerPayments.disconnect(userId);
+    const pending = await this.prisma.reservation.findMany({
+      where: {
+        paymentConnectionId: connectionId,
+        status: ReservationStatus.AWAITING_PAYMENT,
+      },
+      select: {
+        id: true,
+        paymentOrderId: true,
+        guestProfile: { select: { userId: true } },
+      },
+    });
+    for (const reservation of pending) {
+      try {
+        if (reservation.paymentOrderId) {
+          await this.cancelOrderQuietly(
+            reservation.id,
+            reservation.paymentOrderId,
+          );
+        }
+        await this.cancel({
+          id: reservation.id,
+          expectedStatus: ReservationStatus.AWAITING_PAYMENT,
+          cancelledBy: ReservationActor.OWNER,
+          reason: PAYMENT_ACCOUNT_DISCONNECTED_REASON,
+          notifyUserId: reservation.guestProfile.userId,
+        });
+      } catch (error) {
+        this.logger.error(
+          `Falha ao cancelar a reserva ${reservation.id} após desconectar a conta de recebimento: ${errorMessage(error)}`,
+        );
+      }
+    }
+  }
+
   private async cancel(input: {
     id: string;
     expectedStatus: ReservationStatus;
@@ -552,6 +591,7 @@ export class ReservationsService {
     }
     const connection = await this.ownerPayments.getConnectionForOwner(
       room.property.ownerProfile.userId,
+      transaction,
     );
     if (!guest.genderIdentity) {
       throw new ForbiddenException(

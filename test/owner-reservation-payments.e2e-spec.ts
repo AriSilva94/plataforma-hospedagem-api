@@ -5,7 +5,9 @@ import { App } from 'supertest/types';
 import { todayInSaoPaulo } from '../src/availability/availability-rules';
 import {
   GenderIdentity,
+  OwnerPaymentConnectionStatus,
   PaymentStatus,
+  ReservationActor,
   ReservationStatus,
   WebhookEventStatus,
 } from '../src/generated/prisma/client';
@@ -16,7 +18,12 @@ import { PaymentsQueue } from '../src/payments/payments-queue';
 import { RefundReason } from '../src/payments/payment-refund-reasons';
 import { SellerPayment } from '../src/payments/mercado-pago-payments.client';
 import { OwnerPaymentsService } from '../src/owner-payments/owner-payments.service';
-import { TestAccounts, createE2eApp, publishProperty } from './support/e2e';
+import {
+  TestAccounts,
+  connectTestOwner,
+  createE2eApp,
+  publishProperty,
+} from './support/e2e';
 import { FakeMercadoPagoPaymentsClient } from './support/fake-mercado-pago-payments';
 
 type Account = { id: string; cookie: string };
@@ -94,7 +101,10 @@ describe('Reserva com recebimento do proprietário (e2e)', () => {
       include: { paymentConnection: true },
     });
     const connection = await prisma.ownerPaymentConnection.findFirstOrThrow({
-      where: { ownerProfile: { userId: targetOwner.id } },
+      where: {
+        ownerProfile: { userId: targetOwner.id },
+        status: OwnerPaymentConnectionStatus.CONNECTED,
+      },
     });
     expect(stored.paymentResource).toBe('PAYMENT');
     expect(stored.paymentConnectionId).toBe(connection.id);
@@ -240,6 +250,69 @@ describe('Reserva com recebimento do proprietário (e2e)', () => {
       await prisma.reservation.count({ where: { roomId: property.roomId } }),
     ).toBe(0);
     expect(sellerPayments.requests).toHaveLength(callsBefore);
+  });
+
+  it('desconecta a conta, cancela as reservas pendentes com o token antigo e bloqueia novas reservas até outra conexão', async () => {
+    const leaving = await accounts.create(['OWNER'], 'Troca de conta');
+    const property = await publishProperty(app, leaving.cookie);
+    const pending = await reserve(property.roomId, leaving);
+    const http = () => request(app.getHttpServer());
+
+    await http()
+      .delete('/owner/payment-connection')
+      .set('Cookie', leaving.cookie)
+      .expect(204);
+
+    expect(
+      await prisma.reservation.findUniqueOrThrow({
+        where: { id: pending.id },
+      }),
+    ).toMatchObject({
+      status: ReservationStatus.CANCELLED,
+      cancelledBy: ReservationActor.OWNER,
+    });
+    expect(sellerPayments.requests).toContainEqual({
+      operation: 'cancel',
+      paymentId: pending.paymentOrderId,
+      token: `seller-${pending.sellerId}`,
+    });
+    expect(
+      await prisma.notification.count({
+        where: { reservationId: pending.id, type: 'RESERVATION_CANCELLED' },
+      }),
+    ).toBe(1);
+    const previous = await prisma.ownerPaymentConnection.findUniqueOrThrow({
+      where: { sellerId: pending.sellerId },
+    });
+    expect(previous.status).toBe(OwnerPaymentConnectionStatus.DISCONNECTED);
+    await expect(
+      app.get(OwnerPaymentsService).getAccessToken(previous.id),
+    ).resolves.toBe(`seller-${pending.sellerId}`);
+    const status = await http()
+      .get('/owner/payment-connection')
+      .set('Cookie', leaving.cookie)
+      .expect(200);
+    expect(status.body).toMatchObject({ status: 'NOT_CONNECTED' });
+    await http()
+      .delete('/owner/payment-connection')
+      .set('Cookie', leaving.cookie)
+      .expect(404);
+
+    const account = await guest();
+    await http()
+      .post('/reservations')
+      .set('Cookie', account.cookie)
+      .send({
+        roomId: property.roomId,
+        checkIn: day(offset + 3),
+        checkOut: day(offset + 5),
+        guests: 1,
+      })
+      .expect(409);
+
+    await connectTestOwner(app, leaving.id);
+    const next = await reserve(property.roomId, leaving);
+    expect(next.sellerId).not.toBe(pending.sellerId);
   });
 
   it('cria cobranças de proprietários diferentes exclusivamente com o token do recebedor', async () => {

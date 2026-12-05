@@ -3,6 +3,7 @@ import {
   ForbiddenException,
   Injectable,
   Logger,
+  NotFoundException,
   ServiceUnavailableException,
   UnauthorizedException,
 } from '@nestjs/common';
@@ -17,6 +18,10 @@ import { PrismaService } from '../infrastructure/prisma/prisma.service';
 import { PaymentTokenCipher } from './payment-token-cipher';
 import { recordOAuthFailure } from './oauth-diagnostics';
 
+const ACTIVE_STATUSES = [
+  OwnerPaymentConnectionStatus.CONNECTED,
+  OwnerPaymentConnectionStatus.REAUTH_REQUIRED,
+];
 const OAUTH_LIFETIME_MS = 10 * 60 * 1000;
 const REFRESH_MARGIN_MS = 5 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 10000;
@@ -61,8 +66,8 @@ export class OwnerPaymentsService {
 
   async getStatus(userId: string) {
     const owner = await this.owner(userId);
-    const connection = await this.prisma.ownerPaymentConnection.findUnique({
-      where: { ownerProfileId: owner.id },
+    const connection = await this.prisma.ownerPaymentConnection.findFirst({
+      where: { ownerProfileId: owner.id, status: { in: ACTIVE_STATUSES } },
       select: {
         status: true,
         sellerId: true,
@@ -84,10 +89,14 @@ export class OwnerPaymentsService {
       : { status: 'NOT_CONNECTED' as const, sellerId: null, expiresAt: null };
   }
 
-  async getConnectionForOwner(userId: string) {
+  async getConnectionForOwner(
+    userId: string,
+    client: Prisma.TransactionClient = this.prisma,
+  ) {
     const owner = await this.owner(userId);
-    const connection = await this.prisma.ownerPaymentConnection.findUnique({
-      where: { ownerProfileId: owner.id },
+    await client.$queryRaw`SELECT id FROM owner_payment_connections WHERE owner_profile_id = ${owner.id}::uuid AND status = ${OwnerPaymentConnectionStatus.CONNECTED}::"OwnerPaymentConnectionStatus" FOR SHARE`;
+    const connection = await client.ownerPaymentConnection.findFirst({
+      where: { ownerProfileId: owner.id, status: { in: ACTIVE_STATUSES } },
       select: {
         id: true,
         sellerId: true,
@@ -165,9 +174,7 @@ export class OwnerPaymentsService {
             'Proprietário local ativo não encontrado.',
           );
         await tx.$queryRaw`SELECT id FROM owner_profiles WHERE id = ${owner.id}::uuid FOR UPDATE`;
-        const existing = await tx.ownerPaymentConnection.findUnique({
-          where: { ownerProfileId: owner.id },
-        });
+        const existing = await this.reusableConnection(tx, owner.id, sellerId);
         if (
           existing &&
           (existing.source !== OwnerPaymentConnectionSource.TEST_CREDENTIAL ||
@@ -283,9 +290,11 @@ export class OwnerPaymentsService {
       await this.prisma.$transaction(async (tx) => {
         await tx.$queryRaw`SELECT id FROM owner_profiles WHERE id = ${owner.id}::uuid FOR UPDATE`;
         await this.assertSession(tx, userId, sessionId);
-        const existing = await tx.ownerPaymentConnection.findUnique({
-          where: { ownerProfileId: owner.id },
-        });
+        const existing = await this.reusableConnection(
+          tx,
+          owner.id,
+          tokens.sellerId,
+        );
         if (existing && existing.sellerId !== tokens.sellerId) {
           recordOAuthFailure(this.logger, {
             stage: 'seller_identity',
@@ -334,11 +343,15 @@ export class OwnerPaymentsService {
         });
         if (
           !connection ||
-          connection.status !== OwnerPaymentConnectionStatus.CONNECTED
+          connection.status === OwnerPaymentConnectionStatus.REAUTH_REQUIRED ||
+          !this.usable(connection)
         ) {
           return null;
         }
-        if (!this.usable(connection)) return null;
+        const failureStatus =
+          connection.status === OwnerPaymentConnectionStatus.DISCONNECTED
+            ? connection.status
+            : OwnerPaymentConnectionStatus.REAUTH_REQUIRED;
         if (
           connection.source === OwnerPaymentConnectionSource.TEST_CREDENTIAL
         ) {
@@ -358,13 +371,16 @@ export class OwnerPaymentsService {
           if (tokens.sellerId !== connection.sellerId) {
             await tx.ownerPaymentConnection.update({
               where: { id: connectionId },
-              data: { status: OwnerPaymentConnectionStatus.REAUTH_REQUIRED },
+              data: { status: failureStatus },
             });
             return null;
           }
           await tx.ownerPaymentConnection.update({
             where: { id: connectionId },
-            data: this.encryptedTokens(tokens),
+            data: {
+              ...this.encryptedTokens(tokens),
+              status: connection.status,
+            },
           });
           return tokens.accessToken;
         } catch (error) {
@@ -374,7 +390,7 @@ export class OwnerPaymentsService {
           ) {
             await tx.ownerPaymentConnection.update({
               where: { id: connectionId },
-              data: { status: OwnerPaymentConnectionStatus.REAUTH_REQUIRED },
+              data: { status: failureStatus },
             });
             return null;
           }
@@ -385,6 +401,39 @@ export class OwnerPaymentsService {
     );
     if (!accessToken) throw this.connectionRequired();
     return accessToken;
+  }
+
+  async disconnect(userId: string): Promise<string> {
+    const owner = await this.owner(userId);
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM owner_profiles WHERE id = ${owner.id}::uuid FOR UPDATE`;
+      const connection = await tx.ownerPaymentConnection.findFirst({
+        where: { ownerProfileId: owner.id, status: { in: ACTIVE_STATUSES } },
+        select: { id: true },
+      });
+      if (!connection) {
+        throw new NotFoundException('Nenhuma conta Mercado Pago conectada.');
+      }
+      await tx.ownerPaymentConnection.update({
+        where: { id: connection.id },
+        data: { status: OwnerPaymentConnectionStatus.DISCONNECTED },
+      });
+      return connection.id;
+    });
+  }
+
+  private async reusableConnection(
+    tx: Prisma.TransactionClient,
+    ownerProfileId: string,
+    sellerId: string,
+  ) {
+    const active = await tx.ownerPaymentConnection.findFirst({
+      where: { ownerProfileId, status: { in: ACTIVE_STATUSES } },
+    });
+    if (active) return active;
+    return tx.ownerPaymentConnection.findFirst({
+      where: { ownerProfileId, sellerId },
+    });
   }
 
   private async owner(userId: string) {

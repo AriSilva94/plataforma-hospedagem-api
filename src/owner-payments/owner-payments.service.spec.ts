@@ -2,6 +2,7 @@ import { createHash } from 'crypto';
 import {
   ConflictException,
   Logger,
+  NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
 
@@ -35,6 +36,7 @@ describe('OwnerPaymentsService', () => {
     authSession: { findUnique: jest.fn() },
     ownerPaymentConnection: {
       findUnique: jest.fn(),
+      findFirst: jest.fn(),
       update: jest.fn<Promise<unknown>, [unknown]>(),
       create: jest.fn<Promise<unknown>, [unknown]>(),
     },
@@ -72,6 +74,10 @@ describe('OwnerPaymentsService', () => {
       (operation: (tx: typeof db) => unknown) => operation(db),
     );
     db.ownerPaymentConnection.findUnique.mockResolvedValue(null);
+    db.ownerPaymentConnection.findFirst.mockImplementation(
+      (query: unknown) =>
+        db.ownerPaymentConnection.findUnique(query) as Promise<unknown>,
+    );
     service = new OwnerPaymentsService(
       db as unknown as PrismaService,
       environment,
@@ -490,6 +496,117 @@ describe('OwnerPaymentsService', () => {
     expect(db.ownerPaymentConnection.update).toHaveBeenCalledWith(
       expect.objectContaining({
         data: { status: 'REAUTH_REQUIRED' },
+      }),
+    );
+  });
+
+  it('disconnects the active connection under the owner lock', async () => {
+    db.ownerPaymentConnection.findFirst.mockResolvedValue({ id: 'connection' });
+    await expect(service.disconnect(userId)).resolves.toBe('connection');
+    expect(db.$queryRaw).toHaveBeenCalled();
+    expect(db.ownerPaymentConnection.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          ownerProfileId: ownerId,
+          status: { in: ['CONNECTED', 'REAUTH_REQUIRED'] },
+        },
+      }),
+    );
+    expect(db.ownerPaymentConnection.update).toHaveBeenCalledWith({
+      where: { id: 'connection' },
+      data: { status: 'DISCONNECTED' },
+    });
+  });
+
+  it('refuses disconnecting when no account is connected', async () => {
+    await expect(service.disconnect(userId)).rejects.toBeInstanceOf(
+      NotFoundException,
+    );
+    expect(db.ownerPaymentConnection.update).not.toHaveBeenCalled();
+  });
+
+  it('keeps a disconnected connection disconnected when refreshing tokens for pending payments', async () => {
+    db.ownerPaymentConnection.findUnique.mockResolvedValue({
+      id: 'connection',
+      sellerId: '12345',
+      status: 'DISCONNECTED',
+      liveMode: false,
+      accessTokenEncrypted: cipher.encrypt('old-token'),
+      refreshTokenEncrypted: cipher.encrypt('old-refresh'),
+      expiresAt: new Date(0),
+    });
+    tokenResponse();
+    await expect(service.getAccessToken('connection')).resolves.toBe(
+      'seller-token',
+    );
+    expect(db.ownerPaymentConnection.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ status: 'DISCONNECTED' }) as unknown,
+      }),
+    );
+  });
+
+  it('keeps a disconnected connection disconnected when its grant was revoked', async () => {
+    db.ownerPaymentConnection.findUnique.mockResolvedValue({
+      id: 'connection',
+      sellerId: '12345',
+      status: 'DISCONNECTED',
+      liveMode: false,
+      refreshTokenEncrypted: cipher.encrypt('old-refresh'),
+      expiresAt: new Date(0),
+    });
+    fetchMock.mockResolvedValue(new Response('{}', { status: 401 }));
+    await expect(service.getAccessToken('connection')).rejects.toBeInstanceOf(
+      ConflictException,
+    );
+    expect(db.ownerPaymentConnection.update).toHaveBeenCalledWith(
+      expect.objectContaining({ data: { status: 'DISCONNECTED' } }),
+    );
+  });
+
+  it('connects a different account after the previous one was disconnected', async () => {
+    validAttempt();
+    tokenResponse({ user_id: 67890 });
+    await service.completeAuthorization(
+      userId,
+      sessionId,
+      's'.repeat(43),
+      'code',
+    );
+    expect(db.ownerPaymentConnection.findFirst).toHaveBeenNthCalledWith(2, {
+      where: { ownerProfileId: ownerId, sellerId: '67890' },
+    });
+    expect(db.ownerPaymentConnection.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          ownerProfileId: ownerId,
+          sellerId: '67890',
+        }) as unknown,
+      }),
+    );
+  });
+
+  it('reactivates the same disconnected account instead of duplicating it', async () => {
+    validAttempt();
+    tokenResponse();
+    db.ownerPaymentConnection.findFirst
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({
+        id: 'old-connection',
+        sellerId: '12345',
+        status: 'DISCONNECTED',
+      });
+    await service.completeAuthorization(
+      userId,
+      sessionId,
+      's'.repeat(43),
+      'code',
+    );
+    expect(db.ownerPaymentConnection.create).not.toHaveBeenCalled();
+    expect(db.ownerPaymentConnection.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 'old-connection' },
+        data: expect.objectContaining({ status: 'CONNECTED' }) as unknown,
       }),
     );
   });

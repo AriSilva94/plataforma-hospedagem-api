@@ -30,7 +30,10 @@ describe('ReservationPaymentsService', () => {
   };
   const prisma = {
     reservation: { findUnique: jest.fn(), findUniqueOrThrow: jest.fn() },
-    ownerPaymentConnection: { findUnique: jest.fn() },
+    ownerPaymentConnection: {
+      findUnique: jest.fn(),
+      findUniqueOrThrow: jest.fn(),
+    },
   };
   const owners = { getAccessToken: jest.fn() };
   const legacy = {
@@ -127,5 +130,25 @@ describe('ReservationPaymentsService', () => {
     });
     environment.get.mockReturnValue(undefined);
     await expect(service.getOrder('123', 'PAYMENT', '42')).rejects.toThrow();
+  });
+  it('never creates a charge on a disconnected account', async () => {
+    prisma.ownerPaymentConnection.findUniqueOrThrow.mockResolvedValue({
+      ...connection,
+      status: 'DISCONNECTED',
+    });
+    await expect(
+      service.createPix(
+        {
+          reservationId: reservation.id,
+          amountCents: 15000,
+          description: 'Reserva',
+          payerEmail: 'guest@example.com',
+          payerFirstName: 'Guest',
+        },
+        connection.id,
+      ),
+    ).rejects.toThrow('conectar sua conta Mercado Pago');
+    expect(owners.getAccessToken).not.toHaveBeenCalled();
+    expect(payments.createPix).not.toHaveBeenCalled();
   });
 });

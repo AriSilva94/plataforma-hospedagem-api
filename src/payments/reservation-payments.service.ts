@@ -1,6 +1,7 @@
 import { ConflictException, Injectable, Logger } from '@nestjs/common';
 import {
   OwnerPaymentConnectionSource,
+  OwnerPaymentConnectionStatus,
   PaymentResource,
 } from '../generated/prisma/client';
 import { isUUID } from 'class-validator';
@@ -37,6 +38,10 @@ export class ReservationPaymentsService {
       await this.prisma.ownerPaymentConnection.findUniqueOrThrow({
         where: { id: connectionId },
       });
+    if (connection.status !== OwnerPaymentConnectionStatus.CONNECTED)
+      throw new ConflictException(
+        'O proprietário precisa conectar sua conta Mercado Pago para receber reservas.',
+      );
     const token = await this.owners.getAccessToken(connectionId);
     const result = await this.payments.createPix(input, token);
     try {

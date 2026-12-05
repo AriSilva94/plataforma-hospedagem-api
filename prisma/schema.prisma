@@ -70,7 +70,7 @@ model OwnerProfile {
   userId               String                     @unique @map("user_id") @db.Uuid
   user                 User                       @relation(fields: [userId], references: [id], onDelete: Cascade)
   properties           Property[]
-  paymentConnection    OwnerPaymentConnection?
+  paymentConnections   OwnerPaymentConnection[]
   paymentOAuthAttempts OwnerPaymentOAuthAttempt[]
   createdAt            DateTime                   @default(now()) @map("created_at")
   updatedAt            DateTime                   @updatedAt @map("updated_at")
@@ -576,6 +576,7 @@ enum PaymentResource {
 enum OwnerPaymentConnectionStatus {
   CONNECTED
   REAUTH_REQUIRED
+  DISCONNECTED
 }
 
 enum OwnerPaymentConnectionSource {
@@ -585,7 +586,7 @@ enum OwnerPaymentConnectionSource {
 
 model OwnerPaymentConnection {
   id                    String                       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  ownerProfileId        String                       @unique @map("owner_profile_id") @db.Uuid
+  ownerProfileId        String                       @map("owner_profile_id") @db.Uuid
   ownerProfile          OwnerProfile                 @relation(fields: [ownerProfileId], references: [id], onDelete: Restrict)
   sellerId              String                       @unique @map("seller_id")
   accessTokenEncrypted  String                       @map("access_token_encrypted")
@@ -598,6 +599,7 @@ model OwnerPaymentConnection {
   createdAt             DateTime                     @default(now()) @map("created_at")
   updatedAt             DateTime                     @updatedAt @map("updated_at")
 
+  @@index([ownerProfileId])
   @@map("owner_payment_connections")
 }
 

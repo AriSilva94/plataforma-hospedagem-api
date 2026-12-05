@@ -3,6 +3,7 @@ import { AuthModule } from '../auth/auth.module';
 import { MediaModule } from '../media/media.module';
 import { MercadoPagoModule } from '../payments/mercado-pago.module';
 import { NotificationsModule } from '../notifications/notifications.module';
+import { OwnerPaymentConnectionController } from './owner-payment-connection.controller';
 import { OwnerReservationsController } from './owner-reservations.controller';
 import { ReservationMaintenance } from './reservation-maintenance';
 import { ReservationsController } from './reservations.controller';
@@ -17,7 +18,11 @@ import { OwnerPaymentsModule } from '../owner-payments/owner-payments.module';
     NotificationsModule,
     OwnerPaymentsModule,
   ],
-  controllers: [ReservationsController, OwnerReservationsController],
+  controllers: [
+    ReservationsController,
+    OwnerReservationsController,
+    OwnerPaymentConnectionController,
+  ],
   providers: [ReservationsService, ReservationMaintenance],
   exports: [ReservationsService],
 })
