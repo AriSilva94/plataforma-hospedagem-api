@@ -178,6 +178,7 @@ export class PaymentProcessor {
         create: {
           externalPaymentId,
           amountCents,
+          netReceivedCents: order.netReceivedCents ?? null,
           status: PaymentStatus.ORPHAN,
         },
         update: {},
@@ -189,7 +190,13 @@ export class PaymentProcessor {
     }
 
     const decision = await this.prisma.$transaction((tx) =>
-      this.decide(tx, reservation.id, externalPaymentId, amountCents),
+      this.decide(
+        tx,
+        reservation.id,
+        externalPaymentId,
+        amountCents,
+        order.netReceivedCents ?? null,
+      ),
     );
     await this.notifications.dispatch(decision.notificationIds);
     if (decision.refund) {
@@ -223,6 +230,7 @@ export class PaymentProcessor {
     reservationId: string,
     externalPaymentId: string,
     amountCents: number,
+    netReceivedCents: number | null,
   ): Promise<Decision> {
     await tx.$queryRaw`
       SELECT id FROM reservations WHERE id = ${reservationId}::uuid FOR UPDATE`;
@@ -249,6 +257,7 @@ export class PaymentProcessor {
     const data = {
       reservationId,
       amountCents,
+      netReceivedCents,
       status: refundReason
         ? PaymentStatus.REFUND_REQUESTED
         : PaymentStatus.RECEIVED,

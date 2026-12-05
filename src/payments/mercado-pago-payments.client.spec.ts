@@ -134,6 +134,47 @@ describe('MercadoPagoPaymentsClient', () => {
     await expect(client.getPayment('123', 'seller-token')).rejects.toThrow();
   });
 
+  it('reads the net amount received by the seller only for approved payments', async () => {
+    fetchMock.mockResolvedValueOnce(
+      response({
+        ...payment,
+        status: 'approved',
+        transaction_details: {
+          total_paid_amount: 150.5,
+          net_received_amount: 149.01,
+        },
+      }),
+    );
+    await expect(
+      client.getPayment('123', 'seller-token'),
+    ).resolves.toMatchObject({ amountCents: 15050, netReceivedCents: 14901 });
+    for (const details of [
+      { total_paid_amount: 150.5, net_received_amount: 151 },
+      { total_paid_amount: 150.5, net_received_amount: '149.01' },
+      { total_paid_amount: 150.5 },
+    ]) {
+      fetchMock.mockResolvedValueOnce(
+        response({
+          ...payment,
+          status: 'approved',
+          transaction_details: details,
+        }),
+      );
+      await expect(
+        client.getPayment('123', 'seller-token'),
+      ).resolves.toMatchObject({ netReceivedCents: null });
+    }
+    fetchMock.mockResolvedValueOnce(
+      response({
+        ...payment,
+        transaction_details: { net_received_amount: 149.01 },
+      }),
+    );
+    await expect(
+      client.getPayment('123', 'seller-token'),
+    ).resolves.toMatchObject({ netReceivedCents: null });
+  });
+
   it('uses the seller token for cancellation and idempotent refunds without treating arbitrary conflicts as success', async () => {
     fetchMock.mockImplementation(() => Promise.resolve(response(payment)));
     await client.cancelPayment('123', 'seller-token');

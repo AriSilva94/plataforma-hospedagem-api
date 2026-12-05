@@ -544,6 +544,7 @@ model Payment {
   reservation       Reservation?  @relation(fields: [reservationId], references: [id], onDelete: Restrict)
   externalPaymentId String        @unique @map("external_payment_id")
   amountCents       Int           @map("amount_cents")
+  netReceivedCents  Int?          @map("net_received_cents")
   status            PaymentStatus
   refundReason      String?       @map("refund_reason")
   createdAt         DateTime      @default(now()) @map("created_at")

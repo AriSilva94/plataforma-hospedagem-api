@@ -1,4 +1,8 @@
-import { Prisma, ReservationStatus } from '../generated/prisma/client';
+import {
+  PaymentStatus,
+  Prisma,
+  ReservationStatus,
+} from '../generated/prisma/client';
 import { MediaService } from '../media/media.service';
 import { coverMedia } from '../rooms/public-room-card';
 import { nightsBetween } from './reservation-rules';
@@ -105,12 +109,18 @@ export function toReservationResponse(
 export const ownerReservationSelect = {
   ...reservationFieldsSelect,
   guestProfile: { select: { user: { select: { name: true } } } },
+  payments: {
+    where: { status: PaymentStatus.RECEIVED },
+    select: { netReceivedCents: true },
+    take: 1,
+  },
 } satisfies Prisma.ReservationSelect;
 
 export function toOwnerReservationResponse(
   mediaService: MediaService,
   {
     guestProfile,
+    payments,
     ...reservation
   }: Prisma.ReservationGetPayload<{
     select: typeof ownerReservationSelect;
@@ -119,5 +129,6 @@ export function toOwnerReservationResponse(
   return {
     ...toReservationFields(mediaService, reservation),
     guest: { name: guestProfile.user.name },
+    netReceivedCents: payments[0]?.netReceivedCents ?? null,
   };
 }

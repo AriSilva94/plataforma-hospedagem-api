@@ -33,6 +33,7 @@ export class FakeMercadoPagoPaymentsClient implements Pick<
       statusDetail: 'pending_waiting_transfer',
       externalReference: input.reservationId,
       amountCents: input.amountCents,
+      netReceivedCents: null,
       qrCode: `pix-payload-${id}`,
       qrCodeBase64: 'aW1hZ2Vt',
     };

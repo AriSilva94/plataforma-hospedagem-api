@@ -10,6 +10,7 @@ export interface SellerPayment extends PixOrder {
   currency: string;
   collectorId: string;
   applicationId: string | null;
+  netReceivedCents: number | null;
 }
 
 export interface CreateSellerPix {
@@ -128,6 +129,7 @@ export class MercadoPagoPaymentsClient {
     const transaction = record(
       record(body.point_of_interaction).transaction_data,
     );
+    const netReceived = record(body.transaction_details).net_received_amount;
     return {
       id,
       collectorId,
@@ -139,6 +141,14 @@ export class MercadoPagoPaymentsClient {
           ? body.external_reference
           : null,
       amountCents: Math.round(paidAmount * 100),
+      netReceivedCents:
+        body.status === 'approved' &&
+        typeof netReceived === 'number' &&
+        Number.isFinite(netReceived) &&
+        netReceived >= 0 &&
+        netReceived <= paidAmount
+          ? Math.round(netReceived * 100)
+          : null,
       currency: body.currency_id,
       applicationId:
         body.application_id == null ? null : identifier(body.application_id),
