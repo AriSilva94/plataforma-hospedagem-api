@@ -4,10 +4,13 @@ const runId = randomUUID();
 
 process.env.THROTTLE_KEY_PREFIX = `e2e:${runId}`;
 process.env.QUEUE_PREFIX = `e2e-queue:${runId}`;
-process.env.ASAAS_API_URL = 'https://asaas.invalid';
-process.env.ASAAS_API_KEY = 'e2e-asaas-api-key';
-process.env.ASAAS_PIX_ADDRESS_KEY = 'e2e-pix-address-key';
-process.env.ASAAS_WEBHOOK_TOKEN = 'e2e-asaas-webhook-token-32-chars-minimum';
+process.env.MERCADO_PAGO_API_URL = 'https://mercadopago.invalid';
+process.env.MERCADO_PAGO_ACCESS_TOKEN = 'e2e-mercado-pago-access-token';
+process.env.MERCADO_PAGO_WEBHOOK_SECRET = 'e2e-mercado-pago-webhook-secret';
+process.env.MERCADO_PAGO_TOKEN_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString(
+  'base64',
+);
+process.env.MERCADO_PAGO_TEST_MODE = 'true';
 
 jest.mock('nodemailer', () => {
   type Message = { to: string; subject: string; text: string };

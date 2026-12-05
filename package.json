@@ -6,6 +6,8 @@
   "private": true,
   "license": "UNLICENSED",
   "scripts": {
+    "payments:connect-test-owner": "node --env-file=.env -r ts-node/register -r tsconfig-paths/register src/owner-payments/connect-test-owner.ts",
+    "payments:oauth-local-relay": "node --env-file=.env -r ts-node/register src/owner-payments/start-oauth-local-callback-relay.ts",
     "prebuild": "prisma generate",
     "build": "nest build",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p test/load/tsconfig.json",

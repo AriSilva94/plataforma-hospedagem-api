@@ -90,8 +90,7 @@ export function toReservationResponse(
   const showPix =
     reservation.guestProfile.userId === viewerUserId &&
     reservation.status === ReservationStatus.AWAITING_PAYMENT &&
-    reservation.pixPayload !== null &&
-    reservation.pixEncodedImage !== null;
+    reservation.pixPayload !== null;
   return {
     ...toReservationFields(mediaService, reservation),
     pix: showPix

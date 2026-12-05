@@ -92,7 +92,7 @@ Responsible for:
 
 Responsible for:
 
-- Asaas;
+- Mercado Pago;
 - Cloudflare R2;
 - Twilio;
 - Resend;
@@ -104,7 +104,7 @@ External providers must be encapsulated.
 
 Current integrations:
 
-- Asaas
+- Mercado Pago
 - Cloudflare R2
 - Twilio
 - Resend

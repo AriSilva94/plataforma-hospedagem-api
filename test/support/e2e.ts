@@ -10,9 +10,12 @@ import { PasswordService } from '../../src/auth/password.service';
 import { TokenService } from '../../src/auth/token.service';
 import { PrismaService } from '../../src/infrastructure/prisma/prisma.service';
 import { MediaObject, MediaStorage } from '../../src/media/media-storage';
-import { AsaasClient } from '../../src/payments/asaas.client';
+import { MercadoPagoClient } from '../../src/payments/mercado-pago.client';
+import { MercadoPagoPaymentsClient } from '../../src/payments/mercado-pago-payments.client';
+import { PaymentTokenCipher } from '../../src/owner-payments/payment-token-cipher';
 import { UsersService } from '../../src/users/users.service';
-import { FakeAsaasClient } from './fake-asaas';
+import { FakeMercadoPagoClient } from './fake-mercado-pago';
+import { FakeMercadoPagoPaymentsClient } from './fake-mercado-pago-payments';
 
 type Body = Record<string, unknown>;
 type ProfileRole = 'GUEST' | 'OWNER';
@@ -70,18 +73,48 @@ export const roomInput = {
 
 export async function createE2eApp(
   storage: InMemoryMediaStorage = new InMemoryMediaStorage(),
-  asaas: FakeAsaasClient = new FakeAsaasClient(),
+  mercadoPago: FakeMercadoPagoClient = new FakeMercadoPagoClient(),
 ) {
+  const sellerPayments = new FakeMercadoPagoPaymentsClient(mercadoPago);
   const module = await Test.createTestingModule({ imports: [AppModule] })
     .overrideProvider(MediaStorage)
     .useValue(storage)
-    .overrideProvider(AsaasClient)
-    .useValue(asaas)
+    .overrideProvider(MercadoPagoClient)
+    .useValue(mercadoPago)
+    .overrideProvider(MercadoPagoPaymentsClient)
+    .useValue(sellerPayments)
     .compile();
   const app = module.createNestApplication<INestApplication<App>>();
   configureApplication(app);
   await app.init();
-  return { app, prisma: app.get(PrismaService), storage, asaas };
+  return {
+    app,
+    prisma: app.get(PrismaService),
+    storage,
+    mercadoPago,
+    sellerPayments,
+  };
+}
+
+export async function connectTestOwner(
+  app: INestApplication<App>,
+  userId: string,
+) {
+  const prisma = app.get(PrismaService);
+  const owner = await prisma.ownerProfile.findUniqueOrThrow({
+    where: { userId },
+  });
+  const cipher = app.get(PaymentTokenCipher);
+  const sellerId = String(1000000000 + Math.floor(Math.random() * 900000000));
+  return prisma.ownerPaymentConnection.create({
+    data: {
+      ownerProfileId: owner.id,
+      sellerId,
+      accessTokenEncrypted: cipher.encrypt(`seller-${sellerId}`),
+      refreshTokenEncrypted: cipher.encrypt(`refresh-${sellerId}`),
+      expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+    },
+  });
 }
 
 export async function createVerifiedAccount(
@@ -122,6 +155,7 @@ export class TestAccounts {
   async create(
     roles: ProfileRole[] = ['OWNER'],
     name = 'Usuário de teste',
+    connectPayments = true,
   ): Promise<{ id: string; email: string; cookie: string }> {
     const email = `${this.emailPrefix}-${randomUUID()}@example.com`;
     const result = await createVerifiedAccount(this.app, {
@@ -136,6 +170,9 @@ export class TestAccounts {
     });
     for (const role of roles) {
       await this.app.get(UsersService).addProfile(result.user.id, role);
+    }
+    if (connectPayments && roles.includes('OWNER')) {
+      await connectTestOwner(this.app, result.user.id);
     }
     return {
       id: result.user.id,
@@ -172,6 +209,9 @@ export class TestAccounts {
     });
     await prisma.payment.deleteMany({ where: { reservation: reservations } });
     await prisma.reservation.deleteMany({ where: reservations });
+    await prisma.ownerPaymentConnection.deleteMany({
+      where: { ownerProfile: { userId: { in: this.userIds } } },
+    });
     await prisma.property.deleteMany({
       where: { ownerProfile: { userId: { in: this.userIds } } },
     });

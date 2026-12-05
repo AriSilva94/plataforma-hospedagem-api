@@ -20,6 +20,7 @@ import { PaymentsModule } from './payments/payments.module';
 import { ReservationsModule } from './reservations/reservations.module';
 import { RoomsModule } from './rooms/rooms.module';
 import { UsersModule } from './users/users.module';
+import { OwnerPaymentsModule } from './owner-payments/owner-payments.module';
 
 @Module({
   imports: [
@@ -54,6 +55,7 @@ import { UsersModule } from './users/users.module';
     ReservationsModule,
     NotificationsModule,
     PaymentsModule,
+    OwnerPaymentsModule,
   ],
   controllers: [AppController],
   providers: [{ provide: APP_GUARD, useClass: ClientIpThrottlerGuard }],

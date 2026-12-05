@@ -8,7 +8,12 @@ import { Worker } from 'bullmq';
 import { queuePrefix } from '../auth/email-queue';
 import { EnvironmentService } from '../infrastructure/environment/environment.service';
 import { PaymentProcessor } from './payment-processor.service';
-import { PAYMENTS_QUEUE_NAME, PaymentJobData } from './payments-queue';
+import {
+  PAYMENTS_QUEUE_NAME,
+  PAYMENT_RECOVERY_JOB,
+  PaymentJobData,
+} from './payments-queue';
+import { PaymentRecoveryService } from './payment-recovery.service';
 
 @Injectable()
 export class PaymentsWorker implements OnModuleInit, OnModuleDestroy {
@@ -18,6 +23,7 @@ export class PaymentsWorker implements OnModuleInit, OnModuleDestroy {
   constructor(
     private readonly environmentService: EnvironmentService,
     private readonly processor: PaymentProcessor,
+    private readonly recovery: PaymentRecoveryService,
   ) {}
 
   onModuleInit(): void {
@@ -26,7 +32,12 @@ export class PaymentsWorker implements OnModuleInit, OnModuleDestroy {
     }
     this.worker = new Worker(
       PAYMENTS_QUEUE_NAME,
-      (job) => this.processor.handleEvent(job.data.eventId),
+      (job) =>
+        job.name === PAYMENT_RECOVERY_JOB
+          ? this.recovery.recover()
+          : job.data.eventId
+            ? this.processor.handleEvent(job.data.eventId)
+            : Promise.reject(new Error('Evento ausente no job de pagamento.')),
       {
         connection: {
           url: this.environmentService.getOrThrow('REDIS_URL'),

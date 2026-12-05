@@ -94,9 +94,9 @@ describe('reservation-rules', () => {
 
   it('computes hold times', () => {
     const expires = holdExpiresAt(new Date('2026-12-01T12:00:00Z'));
-    expect(expires.toISOString()).toBe('2026-12-01T12:15:00.000Z');
+    expect(expires.toISOString()).toBe('2026-12-01T12:30:00.000Z');
     expect(holdReleaseAt(expires).toISOString()).toBe(
-      '2026-12-01T12:20:00.000Z',
+      '2026-12-01T12:35:00.000Z',
     );
   });
 

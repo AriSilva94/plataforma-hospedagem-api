@@ -1,6 +1,6 @@
 import { INestApplication } from '@nestjs/common';
 import { Queue } from 'bullmq';
-import { randomUUID } from 'crypto';
+import { createHmac, randomUUID } from 'crypto';
 import request from 'supertest';
 import { App } from 'supertest/types';
 import {
@@ -19,17 +19,23 @@ import {
 } from '../src/generated/prisma/client';
 import { PrismaService } from '../src/infrastructure/prisma/prisma.service';
 import {
-  AsaasPaymentStatus,
-  AsaasRequestError,
-} from '../src/payments/asaas.client';
+  MercadoPagoOrderStatus,
+  MercadoPagoOrderStatusDetail,
+  MercadoPagoRequestError,
+} from '../src/payments/mercado-pago.client';
 import { PaymentProcessor } from '../src/payments/payment-processor.service';
 import { RefundReason } from '../src/payments/payment-refund-reasons';
 import { TestAccounts, createE2eApp, publishProperty } from './support/e2e';
-import { FakeAsaasClient } from './support/fake-asaas';
+import { FakeMercadoPagoClient } from './support/fake-mercado-pago';
 
 const NIGHTLY_CENTS = 15000;
 const NIGHTS = 2;
 const TOTAL_CENTS = NIGHTLY_CENTS * NIGHTS;
+
+const PROCESSED = 'order.processed';
+const REFUNDED = 'order.refunded';
+
+const newOrderId = () => `ORD${randomUUID().replace(/-/g, '').toUpperCase()}`;
 
 const addDays = (date: string, days: number): string => {
   const result = new Date(`${date}T00:00:00Z`);
@@ -37,10 +43,10 @@ const addDays = (date: string, days: number): string => {
   return result.toISOString().slice(0, 10);
 };
 
-describe('Webhook do Asaas (e2e)', () => {
+describe('Webhook do Mercado Pago (e2e)', () => {
   let app: INestApplication<App>;
   let prisma: PrismaService;
-  let asaas: FakeAsaasClient;
+  let mercadoPago: FakeMercadoPagoClient;
   let processor: PaymentProcessor;
   let accounts: TestAccounts;
   let ownerId: string;
@@ -49,14 +55,14 @@ describe('Webhook do Asaas (e2e)', () => {
   let roomId: string;
   let propertyId: string;
   let nextOffset = 30;
-  const token = process.env.ASAAS_WEBHOOK_TOKEN ?? '';
+  const secret = process.env.MERCADO_PAGO_WEBHOOK_SECRET ?? '';
   const eventIds: string[] = [];
   const paymentIds: string[] = [];
 
   beforeAll(async () => {
-    ({ app, prisma, asaas } = await createE2eApp());
+    ({ app, prisma, mercadoPago } = await createE2eApp());
     processor = app.get(PaymentProcessor);
-    accounts = new TestAccounts(app, 'asaas-webhook');
+    accounts = new TestAccounts(app, 'mercado-pago-webhook');
     const owner = await accounts.create(['OWNER'], 'Dona de teste');
     ownerId = owner.id;
     ({ roomId, propertyId } = await publishProperty(app, owner.cookie));
@@ -70,8 +76,8 @@ describe('Webhook do Asaas (e2e)', () => {
   });
 
   afterEach(() => {
-    asaas.failGetPayment = false;
-    asaas.refundError = null;
+    mercadoPago.failGetOrder = false;
+    mercadoPago.refundError = null;
   });
 
   afterAll(async () => {
@@ -87,8 +93,8 @@ describe('Webhook do Asaas (e2e)', () => {
 
   const http = () => request(app.getHttpServer());
 
-  const newEventId = () => {
-    const id = `evt_${randomUUID()}`;
+  const eventKey = (orderId: string, action: string) => {
+    const id = `${orderId}:${action}`;
     eventIds.push(id);
     return id;
   };
@@ -110,84 +116,112 @@ describe('Webhook do Asaas (e2e)', () => {
         nightlyPriceCents: NIGHTLY_CENTS,
         totalCents: TOTAL_CENTS,
         holdExpiresAt: new Date(),
-        pixQrCodeId: `qr-${randomUUID()}`,
+        paymentOrderId: newOrderId(),
       },
     });
   }
 
-  function asaasPayment(
-    pixQrCodeId: string | null,
-    value = TOTAL_CENTS / 100,
-    status: string = AsaasPaymentStatus.RECEIVED,
+  function mpOrder(
+    id: string,
+    externalReference: string | null,
+    paidReais = TOTAL_CENTS / 100,
+    status: string = MercadoPagoOrderStatus.PROCESSED,
+    statusDetail: string = MercadoPagoOrderStatusDetail.ACCREDITED,
   ) {
-    const id = `pay_${randomUUID()}`;
     paymentIds.push(id);
-    asaas.payments.set(id, { id, value, status, pixQrCodeId });
+    mercadoPago.orderStates.set(id, {
+      id,
+      status,
+      statusDetail,
+      externalReference,
+      totalPaidAmount: paidReais.toFixed(2),
+    });
     return id;
   }
 
-  function setAsaasStatus(id: string, status: string) {
-    const payment = asaas.payments.get(id);
-    if (payment) {
-      asaas.payments.set(id, { ...payment, status });
+  const paidOrder = (
+    booking: { id: string; paymentOrderId: string | null },
+    paidReais?: number,
+  ) => mpOrder(booking.paymentOrderId ?? newOrderId(), booking.id, paidReais);
+
+  function setOrderStatus(id: string, status: string, statusDetail: string) {
+    const order = mercadoPago.orderStates.get(id);
+    if (order) {
+      mercadoPago.orderStates.set(id, { ...order, status, statusDetail });
     }
   }
 
-  async function stuckRefund(asaasStatus: string) {
+  async function stuckRefund(status: string, statusDetail: string) {
     const booking = await reservation(ReservationStatus.CANCELLED);
-    const paymentId = asaasPayment(
-      booking.pixQrCodeId,
+    const orderId = mpOrder(
+      booking.paymentOrderId as string,
+      booking.id,
       TOTAL_CENTS / 100,
-      asaasStatus,
+      status,
+      statusDetail,
     );
     await prisma.payment.create({
       data: {
-        externalPaymentId: paymentId,
+        externalPaymentId: orderId,
         reservationId: booking.id,
-        pixQrCodeId: booking.pixQrCodeId,
         amountCents: TOTAL_CENTS,
         status: PaymentStatus.REFUND_REQUESTED,
         refundReason: RefundReason.RESERVATION_CLOSED,
       },
     });
-    return paymentId;
+    return orderId;
   }
 
   const refundCalls = (id: string) =>
-    asaas.refunded.filter((refunded) => refunded === id).length;
+    mercadoPago.refunded.filter((refunded) => refunded === id).length;
 
-  const post = (body: unknown, header: string | null = token) => {
-    const call = http().post('/webhooks/asaas');
-    return header === null
-      ? call.send(body as object)
-      : call.set('asaas-access-token', header).send(body as object);
+  const sign = (dataId: string | null, requestId: string, key = secret) => {
+    const ts = String(Date.now());
+    const manifest = `${dataId ? `id:${dataId.toLowerCase()};` : ''}request-id:${requestId};ts:${ts};`;
+    const v1 = createHmac('sha256', key).update(manifest).digest('hex');
+    return `ts=${ts},v1=${v1}`;
   };
 
-  async function deliver(
-    event: string,
-    paymentId: string,
-    eventId = newEventId(),
-    value = TOTAL_CENTS / 100,
-  ) {
-    const response = await post({
-      id: eventId,
-      event,
-      payment: { id: paymentId, value, billingType: 'PIX' },
-    });
+  const post = (
+    body: unknown,
+    dataId: string | null,
+    signature: string | null = 'valid',
+  ) => {
+    const requestId = randomUUID();
+    const query = dataId ? `?data.id=${dataId}&type=order` : '';
+    const call = http()
+      .post(`/webhooks/mercado-pago${query}`)
+      .set('x-request-id', requestId);
+    if (signature === null) {
+      return call.send(body as object);
+    }
+    return call
+      .set(
+        'x-signature',
+        signature === 'valid' ? sign(dataId, requestId) : signature,
+      )
+      .send(body as object);
+  };
+
+  const notification = (action: string, orderId: string) => ({
+    action,
+    api_version: 'v1',
+    type: 'order',
+    data: { id: orderId, status: 'processed', total_paid_amount: '1.00' },
+  });
+
+  async function deliver(action: string, orderId: string) {
+    const response = await post(notification(action, orderId), orderId);
     expect(response.status).toBe(200);
     expect(response.body).toEqual({ received: true });
     const row = await prisma.processedWebhookEvent.findUniqueOrThrow({
-      where: { externalEventId: eventId },
+      where: { externalEventId: eventKey(orderId, action) },
     });
     return row.id;
   }
 
-  async function processEvent(
-    event: string,
-    paymentId: string,
-    value?: number,
-  ) {
-    const id = await deliver(event, paymentId, undefined, value);
+  async function processEvent(action: string, orderId: string) {
+    const id = await deliver(action, orderId);
     await processor.handleEvent(id);
     return prisma.processedWebhookEvent.findUniqueOrThrow({ where: { id } });
   }
@@ -204,44 +238,44 @@ describe('Webhook do Asaas (e2e)', () => {
       select: { userId: true, type: true },
     });
 
-  it('rejeita requisição sem token ou com token errado sem gravar nada', async () => {
-    const missing = newEventId();
-    const wrong = newEventId();
-    const body = (id: string) => ({
-      id,
-      event: 'PAYMENT_RECEIVED',
-      payment: { id: 'pay_x' },
-    });
+  it('rejeita assinatura ausente, errada ou de outro recurso sem gravar nada', async () => {
+    const orderId = newOrderId();
+    const body = notification(PROCESSED, orderId);
+    const requestId = randomUUID();
 
-    await post(body(missing), null).expect(401);
-    await post(body(wrong), `${token.slice(0, -1)}x`).expect(401);
+    await post(body, orderId, null).expect(401);
+    await post(body, orderId, sign(orderId, requestId, 'outro-segredo')).expect(
+      401,
+    );
+    await post(body, orderId, sign(newOrderId(), randomUUID())).expect(401);
+    await post(body, orderId, 'ts=1,v1=abc').expect(401);
 
     expect(
       await prisma.processedWebhookEvent.count({
-        where: { externalEventId: { in: [missing, wrong] } },
+        where: { externalEventId: eventKey(orderId, PROCESSED) },
       }),
     ).toBe(0);
   });
 
   it('rejeita corpo malformado com 400 sem gravar nada', async () => {
-    const eventId = newEventId();
+    const orderId = newOrderId();
 
-    await post({ id: eventId, event: 'PAYMENT_RECEIVED' }).expect(400);
-    await post({ event: 'PAYMENT_RECEIVED', payment: { id: 'x' } }).expect(400);
-    await post([]).expect(400);
+    await post({ type: 'order', data: { id: orderId } }, orderId).expect(400);
+    await post(notification(PROCESSED, orderId), null).expect(400);
+    await post([], orderId).expect(400);
 
     expect(
       await prisma.processedWebhookEvent.count({
-        where: { externalEventId: eventId },
+        where: { externalEventId: eventKey(orderId, PROCESSED) },
       }),
     ).toBe(0);
   });
 
   it('confirma a reserva e notifica hóspede e proprietário', async () => {
     const booking = await reservation(ReservationStatus.AWAITING_PAYMENT);
-    const paymentId = asaasPayment(booking.pixQrCodeId);
+    const paymentId = paidOrder(booking);
 
-    const event = await processEvent('PAYMENT_RECEIVED', paymentId);
+    const event = await processEvent(PROCESSED, paymentId);
 
     expect(event.status).toBe(WebhookEventStatus.PROCESSED);
     expect(event.processedAt).not.toBeNull();
@@ -265,28 +299,28 @@ describe('Webhook do Asaas (e2e)', () => {
     expect(await notificationsOf(booking.id)).toHaveLength(2);
   });
 
-  it('ignora o valor do corpo e usa o valor consultado no Asaas', async () => {
+  it('ignora os dados do corpo e usa a order consultada no Mercado Pago', async () => {
     const booking = await reservation(ReservationStatus.AWAITING_PAYMENT);
-    const paymentId = asaasPayment(booking.pixQrCodeId);
+    const paymentId = paidOrder(booking);
 
-    await processEvent('PAYMENT_RECEIVED', paymentId, 1);
+    await processEvent(PROCESSED, paymentId);
 
     expect(await reservationStatus(booking.id)).toBe(
       ReservationStatus.CONFIRMED,
     );
-    expect(asaas.refunded).not.toContain(paymentId);
+    expect(mercadoPago.refunded).not.toContain(paymentId);
   });
 
   it('processa evento duplicado uma única vez', async () => {
     const booking = await reservation(ReservationStatus.AWAITING_PAYMENT);
-    const paymentId = asaasPayment(booking.pixQrCodeId);
-    const eventId = newEventId();
+    const paymentId = paidOrder(booking);
+    const eventId = eventKey(paymentId, PROCESSED);
 
-    const first = await deliver('PAYMENT_RECEIVED', paymentId, eventId);
-    const second = await deliver('PAYMENT_RECEIVED', paymentId, eventId);
+    const first = await deliver(PROCESSED, paymentId);
+    const second = await deliver(PROCESSED, paymentId);
     await processor.handleEvent(first);
     await processor.handleEvent(second);
-    await deliver('PAYMENT_RECEIVED', paymentId, eventId);
+    await deliver(PROCESSED, paymentId);
 
     expect(first).toBe(second);
     expect(
@@ -298,24 +332,20 @@ describe('Webhook do Asaas (e2e)', () => {
       await prisma.payment.count({ where: { reservationId: booking.id } }),
     ).toBe(1);
     expect(await notificationsOf(booking.id)).toHaveLength(2);
-    expect(asaas.refunded).not.toContain(paymentId);
+    expect(mercadoPago.refunded).not.toContain(paymentId);
   });
 
   it('responde 5xx quando não consegue enfileirar e reenfileira na reentrega', async () => {
     const booking = await reservation(ReservationStatus.AWAITING_PAYMENT);
-    const paymentId = asaasPayment(booking.pixQrCodeId);
-    const eventId = newEventId();
-    const body = {
-      id: eventId,
-      event: 'PAYMENT_RECEIVED',
-      payment: { id: paymentId, value: TOTAL_CENTS / 100, billingType: 'PIX' },
-    };
+    const paymentId = paidOrder(booking);
+    const eventId = eventKey(paymentId, PROCESSED);
+    const body = notification(PROCESSED, paymentId);
     const failing = jest
       .spyOn(Queue.prototype, 'add')
       .mockRejectedValueOnce(new Error('Redis indisponível'));
 
     try {
-      const failed = await post(body);
+      const failed = await post(body, paymentId);
       expect(failed.status).toBeGreaterThanOrEqual(500);
     } finally {
       failing.mockRestore();
@@ -327,7 +357,7 @@ describe('Webhook do Asaas (e2e)', () => {
 
     const enqueued = jest.spyOn(Queue.prototype, 'add');
     try {
-      await post(body).expect(200);
+      await post(body, paymentId).expect(200);
       expect(enqueued).toHaveBeenCalledWith(
         expect.anything(),
         { eventId: row.id },
@@ -345,16 +375,16 @@ describe('Webhook do Asaas (e2e)', () => {
 
   it('estorna quando o valor consultado é diferente do total', async () => {
     const booking = await reservation(ReservationStatus.AWAITING_PAYMENT);
-    const paymentId = asaasPayment(booking.pixQrCodeId, 10);
+    const paymentId = paidOrder(booking, 10);
 
-    await processEvent('PAYMENT_RECEIVED', paymentId);
+    await processEvent(PROCESSED, paymentId);
 
     expect(await paymentRow(paymentId)).toMatchObject({
       status: PaymentStatus.REFUND_REQUESTED,
       refundReason: RefundReason.AMOUNT_MISMATCH,
       amountCents: 1000,
     });
-    expect(asaas.refunded).toContain(paymentId);
+    expect(mercadoPago.refunded).toContain(paymentId);
     expect(await reservationStatus(booking.id)).toBe(
       ReservationStatus.AWAITING_PAYMENT,
     );
@@ -363,9 +393,9 @@ describe('Webhook do Asaas (e2e)', () => {
 
   it('confirma pagamento tardio de reserva expirada com datas livres', async () => {
     const booking = await reservation(ReservationStatus.EXPIRED);
-    const paymentId = asaasPayment(booking.pixQrCodeId);
+    const paymentId = paidOrder(booking);
 
-    await processEvent('PAYMENT_RECEIVED', paymentId);
+    await processEvent(PROCESSED, paymentId);
 
     expect(await reservationStatus(booking.id)).toBe(
       ReservationStatus.CONFIRMED,
@@ -378,14 +408,14 @@ describe('Webhook do Asaas (e2e)', () => {
     'estorna pagamento tardio quando o quarto está %s',
     async (roomStatus) => {
       const booking = await reservation(ReservationStatus.EXPIRED);
-      const paymentId = asaasPayment(booking.pixQrCodeId);
+      const paymentId = paidOrder(booking);
       await prisma.room.update({
         where: { id: roomId },
         data: { status: roomStatus },
       });
 
       try {
-        await processEvent('PAYMENT_RECEIVED', paymentId);
+        await processEvent(PROCESSED, paymentId);
       } finally {
         await prisma.room.update({
           where: { id: roomId },
@@ -397,7 +427,7 @@ describe('Webhook do Asaas (e2e)', () => {
         status: PaymentStatus.REFUND_REQUESTED,
         refundReason: RefundReason.ROOM_UNAVAILABLE,
       });
-      expect(asaas.refunded).toContain(paymentId);
+      expect(mercadoPago.refunded).toContain(paymentId);
       expect(await reservationStatus(booking.id)).toBe(
         ReservationStatus.EXPIRED,
       );
@@ -436,11 +466,11 @@ describe('Webhook do Asaas (e2e)', () => {
     'estorna pagamento tardio quando %s',
     async (_label, makeIneligible, restore) => {
       const booking = await reservation(ReservationStatus.EXPIRED);
-      const paymentId = asaasPayment(booking.pixQrCodeId);
+      const paymentId = paidOrder(booking);
       await makeIneligible();
 
       try {
-        await processEvent('PAYMENT_RECEIVED', paymentId);
+        await processEvent(PROCESSED, paymentId);
       } finally {
         await restore();
       }
@@ -449,7 +479,7 @@ describe('Webhook do Asaas (e2e)', () => {
         status: PaymentStatus.REFUND_REQUESTED,
         refundReason: RefundReason.ROOM_UNAVAILABLE,
       });
-      expect(asaas.refunded).toContain(paymentId);
+      expect(mercadoPago.refunded).toContain(paymentId);
       expect(await reservationStatus(booking.id)).toBe(
         ReservationStatus.EXPIRED,
       );
@@ -461,25 +491,25 @@ describe('Webhook do Asaas (e2e)', () => {
     const offset = (nextOffset += 5);
     const booking = await reservation(ReservationStatus.EXPIRED, offset);
     await reservation(ReservationStatus.CONFIRMED, offset + 1);
-    const paymentId = asaasPayment(booking.pixQrCodeId);
+    const paymentId = paidOrder(booking);
 
-    await processEvent('PAYMENT_RECEIVED', paymentId);
+    await processEvent(PROCESSED, paymentId);
 
     expect(await paymentRow(paymentId)).toMatchObject({
       status: PaymentStatus.REFUND_REQUESTED,
       refundReason: RefundReason.DATES_TAKEN,
     });
-    expect(asaas.refunded).toContain(paymentId);
+    expect(mercadoPago.refunded).toContain(paymentId);
     expect(await reservationStatus(booking.id)).toBe(ReservationStatus.EXPIRED);
   });
 
-  it('estorna segundo pagamento de reserva já confirmada', async () => {
+  it('estorna segunda order da mesma reserva já confirmada', async () => {
     const booking = await reservation(ReservationStatus.AWAITING_PAYMENT);
-    const firstPayment = asaasPayment(booking.pixQrCodeId);
-    const secondPayment = asaasPayment(booking.pixQrCodeId);
+    const firstPayment = paidOrder(booking);
+    const secondPayment = mpOrder(newOrderId(), booking.id);
 
-    await processEvent('PAYMENT_RECEIVED', firstPayment);
-    await processEvent('PAYMENT_RECEIVED', secondPayment);
+    await processEvent(PROCESSED, firstPayment);
+    await processEvent(PROCESSED, secondPayment);
 
     expect((await paymentRow(firstPayment)).status).toBe(
       PaymentStatus.RECEIVED,
@@ -488,53 +518,78 @@ describe('Webhook do Asaas (e2e)', () => {
       status: PaymentStatus.REFUND_REQUESTED,
       refundReason: RefundReason.DUPLICATE_PAYMENT,
     });
-    expect(asaas.refunded).toContain(secondPayment);
-    expect(asaas.refunded).not.toContain(firstPayment);
+    expect(mercadoPago.refunded).toContain(secondPayment);
+    expect(mercadoPago.refunded).not.toContain(firstPayment);
     expect(await notificationsOf(booking.id)).toHaveLength(2);
   });
 
   it('estorna pagamento de reserva cancelada', async () => {
     const booking = await reservation(ReservationStatus.CANCELLED);
-    const paymentId = asaasPayment(booking.pixQrCodeId);
+    const paymentId = paidOrder(booking);
 
-    await processEvent('PAYMENT_RECEIVED', paymentId);
+    await processEvent(PROCESSED, paymentId);
 
     expect(await paymentRow(paymentId)).toMatchObject({
       status: PaymentStatus.REFUND_REQUESTED,
       refundReason: RefundReason.RESERVATION_CLOSED,
     });
-    expect(asaas.refunded).toContain(paymentId);
+    expect(mercadoPago.refunded).toContain(paymentId);
     expect(await reservationStatus(booking.id)).toBe(
       ReservationStatus.CANCELLED,
     );
   });
 
-  it('registra pagamento órfão sem estornar', async () => {
-    const paymentId = asaasPayment(`qr-${randomUUID()}`);
-    const withoutQr = asaasPayment(null);
+  it('acha a reserva pelo external_reference quando a order não foi gravada', async () => {
+    const booking = await prisma.reservation.update({
+      where: { id: (await reservation(ReservationStatus.CANCELLED)).id },
+      data: { paymentOrderId: null },
+    });
+    const paymentId = mpOrder(newOrderId(), booking.id);
 
-    const event = await processEvent('PAYMENT_RECEIVED', paymentId);
-    await processEvent('PAYMENT_RECEIVED', withoutQr);
+    await processEvent(PROCESSED, paymentId);
+
+    expect(await paymentRow(paymentId)).toMatchObject({
+      status: PaymentStatus.REFUND_REQUESTED,
+      refundReason: RefundReason.RESERVATION_CLOSED,
+      reservationId: booking.id,
+    });
+    expect(mercadoPago.refunded).toContain(paymentId);
+  });
+
+  it('registra pagamento órfão sem estornar', async () => {
+    const unknownReservation = mpOrder(newOrderId(), randomUUID());
+    const invalidReference = mpOrder(newOrderId(), 'ext_ref_1234');
+    const withoutReference = mpOrder(newOrderId(), null);
+
+    const event = await processEvent(PROCESSED, unknownReservation);
+    await processEvent(PROCESSED, invalidReference);
+    await processEvent(PROCESSED, withoutReference);
 
     expect(event.status).toBe(WebhookEventStatus.PROCESSED);
-    expect(await paymentRow(paymentId)).toMatchObject({
+    expect(await paymentRow(unknownReservation)).toMatchObject({
       status: PaymentStatus.ORPHAN,
       reservationId: null,
       amountCents: TOTAL_CENTS,
     });
-    expect((await paymentRow(withoutQr)).status).toBe(PaymentStatus.ORPHAN);
-    expect(asaas.refunded).not.toContain(paymentId);
-    expect(asaas.refunded).not.toContain(withoutQr);
+    for (const id of [invalidReference, withoutReference]) {
+      expect((await paymentRow(id)).status).toBe(PaymentStatus.ORPHAN);
+    }
+    for (const id of [unknownReservation, invalidReference, withoutReference]) {
+      expect(mercadoPago.refunded).not.toContain(id);
+    }
   });
 
   it.each([400, 404, 422])(
-    'marca REFUND_FAILED quando o Asaas recusa o estorno com %s e conclui o evento',
+    'marca REFUND_FAILED quando o Mercado Pago recusa o estorno com %s e conclui o evento',
     async (status) => {
       const booking = await reservation(ReservationStatus.CANCELLED);
-      const paymentId = asaasPayment(booking.pixQrCodeId);
-      asaas.refundError = new AsaasRequestError(status, 'Saldo insuficiente');
+      const paymentId = paidOrder(booking);
+      mercadoPago.refundError = new MercadoPagoRequestError(
+        status,
+        'Saldo insuficiente',
+      );
 
-      const event = await processEvent('PAYMENT_RECEIVED', paymentId);
+      const event = await processEvent(PROCESSED, paymentId);
 
       expect(event.status).toBe(WebhookEventStatus.PROCESSED);
       expect((await paymentRow(paymentId)).status).toBe(
@@ -545,19 +600,19 @@ describe('Webhook do Asaas (e2e)', () => {
 
   it('mantém REFUNDED quando a recusa do estorno chega depois de outra entrega estornar', async () => {
     const booking = await reservation(ReservationStatus.CANCELLED);
-    const paymentId = asaasPayment(booking.pixQrCodeId);
+    const paymentId = paidOrder(booking);
     const spy = jest
-      .spyOn(asaas, 'refundPayment')
+      .spyOn(mercadoPago, 'refundOrder')
       .mockImplementationOnce(async () => {
         await prisma.payment.update({
           where: { externalPaymentId: paymentId },
           data: { status: PaymentStatus.REFUNDED },
         });
-        throw new AsaasRequestError(400, 'Cobrança já estornada');
+        throw new MercadoPagoRequestError(400, 'Cobrança já estornada');
       });
 
     try {
-      const event = await processEvent('PAYMENT_RECEIVED', paymentId);
+      const event = await processEvent(PROCESSED, paymentId);
       expect(event.status).toBe(WebhookEventStatus.PROCESSED);
     } finally {
       spy.mockRestore();
@@ -568,12 +623,16 @@ describe('Webhook do Asaas (e2e)', () => {
 
   it('marca REFUNDED e notifica o hóspede quando o estorno é concluído', async () => {
     const booking = await reservation(ReservationStatus.CANCELLED);
-    const paymentId = asaasPayment(booking.pixQrCodeId);
-    await processEvent('PAYMENT_RECEIVED', paymentId);
-    setAsaasStatus(paymentId, AsaasPaymentStatus.REFUNDED);
+    const paymentId = paidOrder(booking);
+    await processEvent(PROCESSED, paymentId);
+    setOrderStatus(
+      paymentId,
+      MercadoPagoOrderStatus.REFUNDED,
+      MercadoPagoOrderStatus.REFUNDED,
+    );
 
-    const event = await processEvent('PAYMENT_REFUNDED', paymentId);
-    await processEvent('PAYMENT_REFUNDED', paymentId);
+    const event = await processEvent(REFUNDED, paymentId);
+    await processEvent(REFUNDED, paymentId);
 
     expect(event.status).toBe(WebhookEventStatus.PROCESSED);
     expect((await paymentRow(paymentId)).status).toBe(PaymentStatus.REFUNDED);
@@ -582,28 +641,16 @@ describe('Webhook do Asaas (e2e)', () => {
     ]);
   });
 
-  it('marca REFUND_FAILED quando o estorno é negado', async () => {
-    const booking = await reservation(ReservationStatus.CANCELLED);
-    const paymentId = asaasPayment(booking.pixQrCodeId);
-    await processEvent('PAYMENT_RECEIVED', paymentId);
-
-    await processEvent('PAYMENT_REFUND_DENIED', paymentId);
-
-    expect((await paymentRow(paymentId)).status).toBe(
-      PaymentStatus.REFUND_FAILED,
-    );
-  });
-
   it('conclui evento de estorno de pagamento desconhecido sem efeito', async () => {
-    const event = await processEvent('PAYMENT_REFUNDED', `pay_${randomUUID()}`);
+    const event = await processEvent(REFUNDED, newOrderId());
 
     expect(event.status).toBe(WebhookEventStatus.PROCESSED);
   });
 
   it('ignora eventos não tratados', async () => {
-    const paymentId = asaasPayment(null);
+    const paymentId = mpOrder(newOrderId(), null);
 
-    const event = await processEvent('PAYMENT_CREATED', paymentId);
+    const event = await processEvent('order.action_required', paymentId);
 
     expect(event.status).toBe(WebhookEventStatus.IGNORED);
     expect(
@@ -613,9 +660,9 @@ describe('Webhook do Asaas (e2e)', () => {
 
   it('marca FAILED em erro, relança e aplica o efeito uma vez ao reprocessar', async () => {
     const booking = await reservation(ReservationStatus.AWAITING_PAYMENT);
-    const paymentId = asaasPayment(booking.pixQrCodeId);
-    const id = await deliver('PAYMENT_RECEIVED', paymentId);
-    asaas.failGetPayment = true;
+    const paymentId = paidOrder(booking);
+    const id = await deliver(PROCESSED, paymentId);
+    mercadoPago.failGetOrder = true;
 
     await expect(processor.handleEvent(id)).rejects.toThrow();
 
@@ -623,10 +670,10 @@ describe('Webhook do Asaas (e2e)', () => {
       where: { id },
     });
     expect(failed.status).toBe(WebhookEventStatus.FAILED);
-    expect(failed.error).toContain('Asaas indisponível');
+    expect(failed.error).toContain('Mercado Pago indisponível');
     expect(failed.processedAt).toBeNull();
 
-    asaas.failGetPayment = false;
+    mercadoPago.failGetOrder = false;
     await processor.handleEvent(id);
     await processor.handleEvent(id);
 
@@ -641,11 +688,11 @@ describe('Webhook do Asaas (e2e)', () => {
     expect(await notificationsOf(booking.id)).toHaveLength(2);
   });
 
-  it('trata entregas simultâneas do mesmo pagamento como duplicadas', async () => {
+  it('aplica uma vez o mesmo evento processado em paralelo', async () => {
     const booking = await reservation(ReservationStatus.AWAITING_PAYMENT);
-    const paymentId = asaasPayment(booking.pixQrCodeId);
-    const first = await deliver('PAYMENT_RECEIVED', paymentId);
-    const second = await deliver('PAYMENT_RECEIVED', paymentId);
+    const paymentId = paidOrder(booking);
+    const first = await deliver(PROCESSED, paymentId);
+    const second = first;
 
     await Promise.all([
       processor.handleEvent(first),
@@ -659,7 +706,7 @@ describe('Webhook do Asaas (e2e)', () => {
       status: PaymentStatus.RECEIVED,
       refundReason: null,
     });
-    expect(asaas.refunded).not.toContain(paymentId);
+    expect(mercadoPago.refunded).not.toContain(paymentId);
     expect(await notificationsOf(booking.id)).toHaveLength(2);
     expect(
       await prisma.processedWebhookEvent.count({
@@ -668,14 +715,14 @@ describe('Webhook do Asaas (e2e)', () => {
           status: WebhookEventStatus.PROCESSED,
         },
       }),
-    ).toBe(2);
+    ).toBe(1);
   });
 
   it('estorna pagamento tardio quando outra reserva ocupa as datas durante a confirmação', async () => {
     const offset = (nextOffset += 5);
     const booking = await reservation(ReservationStatus.EXPIRED, offset);
-    const paymentId = asaasPayment(booking.pixQrCodeId);
-    const id = await deliver('PAYMENT_RECEIVED', paymentId);
+    const paymentId = paidOrder(booking);
+    const id = await deliver(PROCESSED, paymentId);
     let release = () => {};
     const held = new Promise<void>((resolve) => (release = resolve));
     let markInserted = () => {};
@@ -712,7 +759,7 @@ describe('Webhook do Asaas (e2e)', () => {
       status: PaymentStatus.REFUND_REQUESTED,
       refundReason: RefundReason.DATES_TAKEN,
     });
-    expect(asaas.refunded).toContain(paymentId);
+    expect(mercadoPago.refunded).toContain(paymentId);
     expect(await reservationStatus(booking.id)).toBe(ReservationStatus.EXPIRED);
     expect(
       (await prisma.processedWebhookEvent.findUniqueOrThrow({ where: { id } }))
@@ -721,34 +768,44 @@ describe('Webhook do Asaas (e2e)', () => {
   });
 
   it.each([
-    AsaasPaymentStatus.PENDING,
-    AsaasPaymentStatus.REFUNDED,
-    AsaasPaymentStatus.REFUND_IN_PROGRESS,
-  ])('ignora recebimento quando o Asaas informa status %s', async (status) => {
-    const booking = await reservation(ReservationStatus.AWAITING_PAYMENT);
-    const paymentId = asaasPayment(
-      booking.pixQrCodeId,
-      TOTAL_CENTS / 100,
-      status,
+    ['action_required', 'waiting_transfer'],
+    ['processing', 'in_process'],
+    ['canceled', 'expired'],
+    [MercadoPagoOrderStatus.REFUNDED, MercadoPagoOrderStatus.REFUNDED],
+    [MercadoPagoOrderStatus.PROCESSED, 'partially_refunded'],
+  ])(
+    'ignora recebimento quando o Mercado Pago informa %s/%s',
+    async (status, statusDetail) => {
+      const booking = await reservation(ReservationStatus.AWAITING_PAYMENT);
+      const paymentId = mpOrder(
+        booking.paymentOrderId as string,
+        booking.id,
+        TOTAL_CENTS / 100,
+        status,
+        statusDetail,
+      );
+
+      const event = await processEvent(PROCESSED, paymentId);
+
+      expect(event.status).toBe(WebhookEventStatus.IGNORED);
+      expect(await reservationStatus(booking.id)).toBe(
+        ReservationStatus.AWAITING_PAYMENT,
+      );
+      expect(
+        await prisma.payment.count({ where: { externalPaymentId: paymentId } }),
+      ).toBe(0);
+      expect(mercadoPago.refunded).not.toContain(paymentId);
+      expect(await notificationsOf(booking.id)).toHaveLength(0);
+    },
+  );
+
+  it('retoma estorno pendente quando o Mercado Pago ainda informa a order como paga', async () => {
+    const paymentId = await stuckRefund(
+      MercadoPagoOrderStatus.PROCESSED,
+      MercadoPagoOrderStatusDetail.ACCREDITED,
     );
 
-    const event = await processEvent('PAYMENT_RECEIVED', paymentId);
-
-    expect(event.status).toBe(WebhookEventStatus.IGNORED);
-    expect(await reservationStatus(booking.id)).toBe(
-      ReservationStatus.AWAITING_PAYMENT,
-    );
-    expect(
-      await prisma.payment.count({ where: { externalPaymentId: paymentId } }),
-    ).toBe(0);
-    expect(asaas.refunded).not.toContain(paymentId);
-    expect(await notificationsOf(booking.id)).toHaveLength(0);
-  });
-
-  it('retoma estorno pendente quando o Asaas ainda informa o pagamento como recebido', async () => {
-    const paymentId = await stuckRefund(AsaasPaymentStatus.RECEIVED);
-
-    const event = await processEvent('PAYMENT_RECEIVED', paymentId);
+    const event = await processEvent(PROCESSED, paymentId);
 
     expect(event.status).toBe(WebhookEventStatus.PROCESSED);
     expect(refundCalls(paymentId)).toBe(1);
@@ -757,10 +814,13 @@ describe('Webhook do Asaas (e2e)', () => {
     );
   });
 
-  it('não pede o estorno de novo quando o Asaas já registrou o pedido', async () => {
-    const paymentId = await stuckRefund(AsaasPaymentStatus.REFUND_REQUESTED);
+  it('não pede o estorno de novo quando o Mercado Pago já estornou a order', async () => {
+    const paymentId = await stuckRefund(
+      MercadoPagoOrderStatus.REFUNDED,
+      MercadoPagoOrderStatus.REFUNDED,
+    );
 
-    await processEvent('PAYMENT_RECEIVED', paymentId);
+    await processEvent(PROCESSED, paymentId);
 
     expect(refundCalls(paymentId)).toBe(0);
     expect((await paymentRow(paymentId)).status).toBe(
@@ -770,21 +830,33 @@ describe('Webhook do Asaas (e2e)', () => {
 
   it.each([
     ['erro de rede', () => new Error('socket hang up')],
-    ['erro 5xx do Asaas', () => new AsaasRequestError(502, 'Bad gateway')],
     [
-      'erro 429 do Asaas',
-      () => new AsaasRequestError(429, 'Too many requests'),
+      'erro 5xx do Mercado Pago',
+      () => new MercadoPagoRequestError(502, 'Bad gateway'),
     ],
-    ['erro 401 do Asaas', () => new AsaasRequestError(401, 'Unauthorized')],
-    ['erro 403 do Asaas', () => new AsaasRequestError(403, 'Forbidden')],
-    ['erro 408 do Asaas', () => new AsaasRequestError(408, 'Request timeout')],
+    [
+      'erro 429 do Mercado Pago',
+      () => new MercadoPagoRequestError(429, 'Too many requests'),
+    ],
+    [
+      'erro 401 do Mercado Pago',
+      () => new MercadoPagoRequestError(401, 'Unauthorized'),
+    ],
+    [
+      'erro 403 do Mercado Pago',
+      () => new MercadoPagoRequestError(403, 'Forbidden'),
+    ],
+    [
+      'erro 408 do Mercado Pago',
+      () => new MercadoPagoRequestError(408, 'Request timeout'),
+    ],
   ])(
     'mantém o estorno pendente e reprocessa após %s',
     async (_label, makeError) => {
       const booking = await reservation(ReservationStatus.CANCELLED);
-      const paymentId = asaasPayment(booking.pixQrCodeId);
-      const id = await deliver('PAYMENT_RECEIVED', paymentId);
-      asaas.refundError = makeError();
+      const paymentId = paidOrder(booking);
+      const id = await deliver(PROCESSED, paymentId);
+      mercadoPago.refundError = makeError();
 
       await expect(processor.handleEvent(id)).rejects.toThrow();
 
@@ -797,7 +869,7 @@ describe('Webhook do Asaas (e2e)', () => {
       );
       expect(refundCalls(paymentId)).toBe(0);
 
-      asaas.refundError = null;
+      mercadoPago.refundError = null;
       await processor.handleEvent(id);
       await processor.handleEvent(id);
 
@@ -813,12 +885,12 @@ describe('Webhook do Asaas (e2e)', () => {
     },
   );
 
-  it('ignora PAYMENT_REFUNDED quando o Asaas não informa o pagamento como estornado', async () => {
+  it('ignora order.refunded quando o Mercado Pago não informa a order como estornada', async () => {
     const booking = await reservation(ReservationStatus.CANCELLED);
-    const paymentId = asaasPayment(booking.pixQrCodeId);
-    await processEvent('PAYMENT_RECEIVED', paymentId);
+    const paymentId = paidOrder(booking);
+    await processEvent(PROCESSED, paymentId);
 
-    const event = await processEvent('PAYMENT_REFUNDED', paymentId);
+    const event = await processEvent(REFUNDED, paymentId);
 
     expect(event.status).toBe(WebhookEventStatus.IGNORED);
     expect((await paymentRow(paymentId)).status).toBe(
@@ -827,31 +899,19 @@ describe('Webhook do Asaas (e2e)', () => {
     expect(await notificationsOf(booking.id)).toHaveLength(0);
   });
 
-  it('mantém REFUNDED quando a negativa de estorno chega atrasada', async () => {
-    const booking = await reservation(ReservationStatus.CANCELLED);
-    const paymentId = asaasPayment(booking.pixQrCodeId);
-    await processEvent('PAYMENT_RECEIVED', paymentId);
-    setAsaasStatus(paymentId, AsaasPaymentStatus.REFUNDED);
-    await processEvent('PAYMENT_REFUNDED', paymentId);
-
-    await processEvent('PAYMENT_REFUND_DENIED', paymentId);
-
-    expect((await paymentRow(paymentId)).status).toBe(PaymentStatus.REFUNDED);
-  });
-
   it.each([ReservationStatus.CHECKED_IN, ReservationStatus.CHECKED_OUT])(
     'estorna pagamento de reserva %s',
     async (status) => {
       const booking = await reservation(status);
-      const paymentId = asaasPayment(booking.pixQrCodeId);
+      const paymentId = paidOrder(booking);
 
-      await processEvent('PAYMENT_RECEIVED', paymentId);
+      await processEvent(PROCESSED, paymentId);
 
       expect(await paymentRow(paymentId)).toMatchObject({
         status: PaymentStatus.REFUND_REQUESTED,
         refundReason: RefundReason.RESERVATION_CLOSED,
       });
-      expect(asaas.refunded).toContain(paymentId);
+      expect(mercadoPago.refunded).toContain(paymentId);
       expect(await reservationStatus(booking.id)).toBe(status);
     },
   );
