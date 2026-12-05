@@ -22,7 +22,7 @@ import {
   publishProperty,
   roomInput,
 } from './support/e2e';
-import { FakeAsaasClient } from './support/fake-asaas';
+import { FakeMercadoPagoClient } from './support/fake-mercado-pago';
 
 const addDays = (date: string, days: number): string => {
   const result = new Date(`${date}T00:00:00Z`);
@@ -36,7 +36,7 @@ type Body = Record<string, unknown>;
 describe('Cancelamento e ocupação de reservas (e2e)', () => {
   let app: INestApplication<App>;
   let prisma: PrismaService;
-  let asaas: FakeAsaasClient;
+  let mercadoPago: FakeMercadoPagoClient;
   let accounts: TestAccounts;
   let owner: Account;
   let propertyId: string;
@@ -45,7 +45,7 @@ describe('Cancelamento e ocupação de reservas (e2e)', () => {
   const day = (offset: number) => addDays(today, offset);
 
   beforeAll(async () => {
-    ({ app, prisma, asaas } = await createE2eApp());
+    ({ app, prisma, mercadoPago } = await createE2eApp());
     accounts = new TestAccounts(app, 'reservation-cancellation');
     owner = await accounts.create(['OWNER'], 'Dona de teste');
     ({ propertyId, roomId } = await publishProperty(app, owner.cookie, {
@@ -131,7 +131,7 @@ describe('Cancelamento e ocupação de reservas (e2e)', () => {
       const account = await guest();
       const created = await reserve(account, 110, 112).expect(201);
       const { id } = created.body as { id: string };
-      const { pixQrCodeId } = await prisma.reservation.findUniqueOrThrow({
+      const { paymentOrderId } = await prisma.reservation.findUniqueOrThrow({
         where: { id },
       });
 
@@ -146,7 +146,7 @@ describe('Cancelamento e ocupação de reservas (e2e)', () => {
         cancelReason: 'Mudei de ideia',
         pix: null,
       });
-      expect(asaas.deleted).toContain(pixQrCodeId);
+      expect(mercadoPago.cancelled).toContain(paymentOrderId);
       expect(await notificationsOf(id)).toEqual([]);
       await reserve(await guest(), 110, 112).expect(201);
     });
@@ -187,10 +187,10 @@ describe('Cancelamento e ocupação de reservas (e2e)', () => {
       const account = await guest();
       const created = await reserve(account, 350, 352).expect(201);
       const { id } = created.body as { id: string };
-      const { pixQrCodeId } = await prisma.reservation.findUniqueOrThrow({
+      const { paymentOrderId } = await prisma.reservation.findUniqueOrThrow({
         where: { id },
       });
-      asaas.failDeleteIds.add(pixQrCodeId as string);
+      mercadoPago.failCancelIds.add(paymentOrderId as string);
       const logged = jest
         .spyOn(Logger.prototype, 'error')
         .mockImplementation(() => {});
@@ -201,9 +201,9 @@ describe('Cancelamento e ocupação de reservas (e2e)', () => {
         status: ReservationStatus.CANCELLED,
       });
       expect(logged).toHaveBeenCalledWith(
-        expect.stringContaining(`Falha ao apagar o QR PIX da reserva ${id}`),
+        expect.stringContaining(`Falha ao cancelar o PIX da reserva ${id}`),
       );
-      asaas.failDeleteIds.clear();
+      mercadoPago.failCancelIds.clear();
       jest.restoreAllMocks();
     });
 
@@ -250,7 +250,7 @@ describe('Cancelamento e ocupação de reservas (e2e)', () => {
       const { id } = await seed(account, ReservationStatus.CHECKED_IN, -3, -1);
       jest.spyOn(prisma.reservation, 'findFirst').mockResolvedValueOnce({
         status: ReservationStatus.CONFIRMED,
-        pixQrCodeId: null,
+        paymentOrderId: null,
         room: { property: { ownerProfile: { userId: owner.id } } },
         guestProfile: { userId: account.id },
       } as never);

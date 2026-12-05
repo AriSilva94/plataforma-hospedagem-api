@@ -66,28 +66,31 @@ model GuestProfile {
 }
 
 model OwnerProfile {
-  id         String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  userId     String     @unique @map("user_id") @db.Uuid
-  user       User       @relation(fields: [userId], references: [id], onDelete: Cascade)
-  properties Property[]
-  createdAt  DateTime   @default(now()) @map("created_at")
-  updatedAt  DateTime   @updatedAt @map("updated_at")
+  id                   String                     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId               String                     @unique @map("user_id") @db.Uuid
+  user                 User                       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  properties           Property[]
+  paymentConnections   OwnerPaymentConnection[]
+  paymentOAuthAttempts OwnerPaymentOAuthAttempt[]
+  createdAt            DateTime                   @default(now()) @map("created_at")
+  updatedAt            DateTime                   @updatedAt @map("updated_at")
 
   @@map("owner_profiles")
 }
 
 model AuthSession {
-  id                  String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  userId              String    @map("user_id") @db.Uuid
-  familyId            String    @map("family_id") @db.Uuid
-  refreshTokenHash    String    @map("refresh_token_hash")
-  expiresAt           DateTime  @map("expires_at")
-  absoluteExpiresAt   DateTime  @map("absolute_expires_at")
-  revokedAt           DateTime? @map("revoked_at")
-  replacedBySessionId String?   @map("replaced_by_session_id") @db.Uuid
-  user                User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  createdAt           DateTime  @default(now()) @map("created_at")
-  updatedAt           DateTime  @updatedAt @map("updated_at")
+  id                   String                     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  userId               String                     @map("user_id") @db.Uuid
+  familyId             String                     @map("family_id") @db.Uuid
+  refreshTokenHash     String                     @map("refresh_token_hash")
+  expiresAt            DateTime                   @map("expires_at")
+  absoluteExpiresAt    DateTime                   @map("absolute_expires_at")
+  revokedAt            DateTime?                  @map("revoked_at")
+  replacedBySessionId  String?                    @map("replaced_by_session_id") @db.Uuid
+  user                 User                       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  paymentOAuthAttempts OwnerPaymentOAuthAttempt[]
+  createdAt            DateTime                   @default(now()) @map("created_at")
+  updatedAt            DateTime                   @updatedAt @map("updated_at")
 
   @@index([userId])
   @@index([familyId])
@@ -499,32 +502,35 @@ enum NotificationType {
 }
 
 model Reservation {
-  id                String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  roomId            String            @map("room_id") @db.Uuid
-  room              Room              @relation(fields: [roomId], references: [id], onDelete: Restrict)
-  guestProfileId    String            @map("guest_profile_id") @db.Uuid
-  guestProfile      GuestProfile      @relation(fields: [guestProfileId], references: [id], onDelete: Restrict)
-  status            ReservationStatus
-  checkIn           DateTime          @map("check_in") @db.Date
-  checkOut          DateTime          @map("check_out") @db.Date
-  guests            Int
-  nightlyPriceCents Int               @map("nightly_price_cents")
-  totalCents        Int               @map("total_cents")
-  holdExpiresAt     DateTime          @map("hold_expires_at")
-  pixQrCodeId       String?           @unique @map("pix_qr_code_id")
-  pixPayload        String?           @map("pix_payload")
-  pixEncodedImage   String?           @map("pix_encoded_image")
-  confirmedAt       DateTime?         @map("confirmed_at")
-  checkedInAt       DateTime?         @map("checked_in_at")
-  checkedOutAt      DateTime?         @map("checked_out_at")
-  expiredAt         DateTime?         @map("expired_at")
-  cancelledAt       DateTime?         @map("cancelled_at")
-  cancelledBy       ReservationActor? @map("cancelled_by")
-  cancelReason      String?           @map("cancel_reason")
-  payments          Payment[]
-  notifications     Notification[]
-  createdAt         DateTime          @default(now()) @map("created_at")
-  updatedAt         DateTime          @updatedAt @map("updated_at")
+  id                  String                  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  roomId              String                  @map("room_id") @db.Uuid
+  room                Room                    @relation(fields: [roomId], references: [id], onDelete: Restrict)
+  guestProfileId      String                  @map("guest_profile_id") @db.Uuid
+  guestProfile        GuestProfile            @relation(fields: [guestProfileId], references: [id], onDelete: Restrict)
+  status              ReservationStatus
+  checkIn             DateTime                @map("check_in") @db.Date
+  checkOut            DateTime                @map("check_out") @db.Date
+  guests              Int
+  nightlyPriceCents   Int                     @map("nightly_price_cents")
+  totalCents          Int                     @map("total_cents")
+  holdExpiresAt       DateTime                @map("hold_expires_at")
+  paymentOrderId      String?                 @unique @map("payment_order_id")
+  paymentResource     PaymentResource         @default(ORDER) @map("payment_resource")
+  paymentConnectionId String?                 @map("payment_connection_id") @db.Uuid
+  paymentConnection   OwnerPaymentConnection? @relation(fields: [paymentConnectionId], references: [id], onDelete: Restrict)
+  pixPayload          String?                 @map("pix_payload")
+  pixEncodedImage     String?                 @map("pix_encoded_image")
+  confirmedAt         DateTime?               @map("confirmed_at")
+  checkedInAt         DateTime?               @map("checked_in_at")
+  checkedOutAt        DateTime?               @map("checked_out_at")
+  expiredAt           DateTime?               @map("expired_at")
+  cancelledAt         DateTime?               @map("cancelled_at")
+  cancelledBy         ReservationActor?       @map("cancelled_by")
+  cancelReason        String?                 @map("cancel_reason")
+  payments            Payment[]
+  notifications       Notification[]
+  createdAt           DateTime                @default(now()) @map("created_at")
+  updatedAt           DateTime                @updatedAt @map("updated_at")
 
   @@index([roomId, status])
   @@index([guestProfileId, createdAt(sort: Desc)])
@@ -537,7 +543,6 @@ model Payment {
   reservationId     String?       @map("reservation_id") @db.Uuid
   reservation       Reservation?  @relation(fields: [reservationId], references: [id], onDelete: Restrict)
   externalPaymentId String        @unique @map("external_payment_id")
-  pixQrCodeId       String?       @map("pix_qr_code_id")
   amountCents       Int           @map("amount_cents")
   status            PaymentStatus
   refundReason      String?       @map("refund_reason")
@@ -553,12 +558,65 @@ model ProcessedWebhookEvent {
   externalEventId   String             @unique @map("external_event_id")
   eventType         String             @map("event_type")
   externalPaymentId String?            @map("external_payment_id")
+  sellerId          String?            @map("seller_id")
+  resourceType      PaymentResource    @default(ORDER) @map("resource_type")
   status            WebhookEventStatus
   error             String?
   receivedAt        DateTime           @default(now()) @map("received_at")
   processedAt       DateTime?          @map("processed_at")
 
   @@map("processed_webhook_events")
+}
+
+enum PaymentResource {
+  ORDER
+  PAYMENT
+}
+
+enum OwnerPaymentConnectionStatus {
+  CONNECTED
+  REAUTH_REQUIRED
+  DISCONNECTED
+}
+
+enum OwnerPaymentConnectionSource {
+  OAUTH
+  TEST_CREDENTIAL
+}
+
+model OwnerPaymentConnection {
+  id                    String                       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  ownerProfileId        String                       @map("owner_profile_id") @db.Uuid
+  ownerProfile          OwnerProfile                 @relation(fields: [ownerProfileId], references: [id], onDelete: Restrict)
+  sellerId              String                       @unique @map("seller_id")
+  accessTokenEncrypted  String                       @map("access_token_encrypted")
+  refreshTokenEncrypted String?                      @map("refresh_token_encrypted")
+  source                OwnerPaymentConnectionSource @default(OAUTH)
+  liveMode              Boolean                      @default(false) @map("live_mode")
+  expiresAt             DateTime                     @map("expires_at")
+  status                OwnerPaymentConnectionStatus @default(CONNECTED)
+  reservations          Reservation[]
+  createdAt             DateTime                     @default(now()) @map("created_at")
+  updatedAt             DateTime                     @updatedAt @map("updated_at")
+
+  @@index([ownerProfileId])
+  @@map("owner_payment_connections")
+}
+
+model OwnerPaymentOAuthAttempt {
+  id                    String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  ownerProfileId        String       @map("owner_profile_id") @db.Uuid
+  ownerProfile          OwnerProfile @relation(fields: [ownerProfileId], references: [id], onDelete: Cascade)
+  sessionId             String       @map("session_id") @db.Uuid
+  session               AuthSession  @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  stateHash             String       @unique @map("state_hash")
+  codeVerifierEncrypted String       @map("code_verifier_encrypted")
+  expiresAt             DateTime     @map("expires_at")
+  consumedAt            DateTime?    @map("consumed_at")
+  createdAt             DateTime     @default(now()) @map("created_at")
+
+  @@index([expiresAt])
+  @@map("owner_payment_oauth_attempts")
 }
 
 model Notification {

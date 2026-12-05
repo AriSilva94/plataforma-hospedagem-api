@@ -16,7 +16,7 @@ import {
 import { PrismaService } from '../src/infrastructure/prisma/prisma.service';
 import { MediaService } from '../src/media/media.service';
 import { TestAccounts, createE2eApp, publishProperty } from './support/e2e';
-import { FakeAsaasClient } from './support/fake-asaas';
+import { FakeMercadoPagoClient } from './support/fake-mercado-pago';
 
 const addDays = (date: string, days: number): string => {
   const result = new Date(`${date}T00:00:00Z`);
@@ -43,7 +43,7 @@ type ReservationBody = {
 describe('Reservas (e2e)', () => {
   let app: INestApplication<App>;
   let prisma: PrismaService;
-  let asaas: FakeAsaasClient;
+  let mercadoPago: FakeMercadoPagoClient;
   let accounts: TestAccounts;
   let owner: Account;
   let roomId: string;
@@ -53,7 +53,7 @@ describe('Reservas (e2e)', () => {
   const day = (offset: number) => addDays(today, offset);
 
   beforeAll(async () => {
-    ({ app, prisma, asaas } = await createE2eApp());
+    ({ app, prisma, mercadoPago } = await createE2eApp());
     accounts = new TestAccounts(app, 'reservations');
     owner = await accounts.create(['OWNER', 'GUEST'], 'Dona de teste');
     await prisma.guestProfile.update({
@@ -123,24 +123,30 @@ describe('Reservas (e2e)', () => {
         coverType: MediaType.IMAGE,
       },
     });
-    const qr = [...asaas.qrCodes.values()].find(
+    const qr = [...mercadoPago.orders.values()].find(
       (code) => code.reservationId === body.id,
     );
-    expect(qr).toMatchObject({ amountCents: 45000 });
+    expect(qr).toMatchObject({
+      amountCents: 45000,
+      payerEmail: (
+        await prisma.user.findUniqueOrThrow({ where: { id: account.id } })
+      ).email,
+      payerFirstName: 'Hóspede',
+    });
     expect(body.pix).toEqual({
-      payload: qr?.payload,
-      encodedImage: qr?.encodedImage,
+      payload: qr?.qrCode,
+      encodedImage: qr?.qrCodeBase64,
     });
     const holdMs = new Date(body.holdExpiresAt).getTime() - before;
-    expect(holdMs).toBeGreaterThan(14 * 60 * 1000);
-    expect(holdMs).toBeLessThan(16 * 60 * 1000);
+    expect(holdMs).toBeGreaterThan(29 * 60 * 1000);
+    expect(holdMs).toBeLessThan(31 * 60 * 1000);
     const stored = await prisma.reservation.findUniqueOrThrow({
       where: { id: body.id },
     });
-    expect(stored.pixQrCodeId).toBe(qr?.id);
+    expect(stored.paymentOrderId).toBe(qr?.id);
   });
 
-  it('gera o PIX quando o título do quarto é longo', async () => {
+  it('envia o título longo do quarto inteiro na descrição do PIX', async () => {
     const account = await guest();
     const original = await prisma.room.findUniqueOrThrow({
       where: { id: otherRoomId },
@@ -156,10 +162,12 @@ describe('Reservas (e2e)', () => {
       });
 
       expect(response.status).toBe(201);
-      const qr = [...asaas.qrCodes.values()].find(
+      const qr = [...mercadoPago.orders.values()].find(
         (code) => code.reservationId === (response.body as ReservationBody).id,
       );
-      expect(qr?.description).toBe('Reserva Suíte master com varanda e vi');
+      expect(qr?.description).toBe(
+        `Reserva Suíte master com varanda e vista para o mar ${day(40)} a ${day(42)}`,
+      );
     } finally {
       await prisma.room.update({
         where: { id: otherRoomId },
@@ -264,7 +272,7 @@ describe('Reservas (e2e)', () => {
 
   it('cancela a reserva e responde 502 quando o Asaas falha', async () => {
     const account = await guest();
-    asaas.failQrCreation = true;
+    mercadoPago.failOrderCreation = true;
     try {
       const response = await reserve(account, day(70), day(71));
       expect(response.status).toBe(502);
@@ -272,7 +280,7 @@ describe('Reservas (e2e)', () => {
         message: 'Não foi possível gerar o pagamento. Tente novamente.',
       });
     } finally {
-      asaas.failQrCreation = false;
+      mercadoPago.failOrderCreation = false;
     }
     const stored = await prisma.reservation.findFirstOrThrow({
       where: { guestProfile: { userId: account.id } },
@@ -309,13 +317,13 @@ describe('Reservas (e2e)', () => {
     expect(stored).toMatchObject({
       status: ReservationStatus.CANCELLED,
       cancelledBy: ReservationActor.SYSTEM,
-      pixQrCodeId: null,
+      paymentOrderId: null,
     });
     expect(stored.cancelledAt).toBeInstanceOf(Date);
-    const qr = [...asaas.qrCodes.values()].find(
+    const qr = [...mercadoPago.orders.values()].find(
       (code) => code.reservationId === stored.id,
     );
-    expect(asaas.deleted).toContain(qr?.id);
+    expect(mercadoPago.cancelled).toContain(qr?.id);
     await reserve(await guest(), day(75), day(76)).expect(201);
   });
 
@@ -336,8 +344,8 @@ describe('Reservas (e2e)', () => {
       where: { guestProfile: { userId: account.id } },
     });
     expect(stored.status).toBe(ReservationStatus.AWAITING_PAYMENT);
-    expect(stored.pixQrCodeId).not.toBeNull();
-    expect(asaas.deleted).not.toContain(stored.pixQrCodeId);
+    expect(stored.paymentOrderId).not.toBeNull();
+    expect(mercadoPago.cancelled).not.toContain(stored.paymentOrderId);
   });
 
   it('aceita só uma de duas reservas simultâneas nas mesmas datas', async () => {

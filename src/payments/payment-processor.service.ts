@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import {
   NotificationType,
   PaymentStatus,
+  PaymentResource,
   Prisma,
   ReservationStatus,
   WebhookEventStatus,
@@ -13,26 +14,24 @@ import {
   ReservationsService,
   isReservationOverlapError,
 } from '../reservations/reservations.service';
+import { isUUID } from 'class-validator';
 import {
-  AsaasClient,
-  AsaasPaymentStatus,
-  AsaasRequestError,
-} from './asaas.client';
+  MercadoPagoOrder,
+  MercadoPagoOrderStatus,
+  MercadoPagoOrderStatusDetail,
+  MercadoPagoRequestError,
+} from './mercado-pago.client';
 import { RefundReason } from './payment-refund-reasons';
+import { ReservationPaymentsService } from './reservation-payments.service';
 
-export const ASAAS_PROVIDER = 'ASAAS';
+export const MERCADO_PAGO_PROVIDER = 'MERCADO_PAGO';
 
-const AsaasEventType = {
-  PAYMENT_RECEIVED: 'PAYMENT_RECEIVED',
-  PAYMENT_REFUNDED: 'PAYMENT_REFUNDED',
-  PAYMENT_REFUND_DENIED: 'PAYMENT_REFUND_DENIED',
+const OrderAction = {
+  PROCESSED: 'order.processed',
+  REFUNDED: 'order.refunded',
 } as const;
 
 const ERROR_MAX_LENGTH = 500;
-const PAID_STATUSES: string[] = [
-  AsaasPaymentStatus.RECEIVED,
-  AsaasPaymentStatus.CONFIRMED,
-];
 const FINISHED_STATUSES: WebhookEventStatus[] = [
   WebhookEventStatus.PROCESSED,
   WebhookEventStatus.IGNORED,
@@ -65,7 +64,7 @@ const toIsoDate = (value: Date): string => value.toISOString().slice(0, 10);
 const TRANSIENT_CLIENT_ERROR_STATUSES = [401, 403, 408, 429];
 
 const isRefundRejection = (error: unknown): boolean =>
-  error instanceof AsaasRequestError &&
+  error instanceof MercadoPagoRequestError &&
   error.status >= 400 &&
   error.status < 500 &&
   !TRANSIENT_CLIENT_ERROR_STATUSES.includes(error.status);
@@ -73,13 +72,20 @@ const isRefundRejection = (error: unknown): boolean =>
 const errorMessage = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
+const isPaid = (order: MercadoPagoOrder): boolean =>
+  order.status === MercadoPagoOrderStatus.PROCESSED &&
+  order.statusDetail === MercadoPagoOrderStatusDetail.ACCREDITED;
+
+const toCents = (amount: string | null): number =>
+  Math.round(Number(amount ?? 0) * 100);
+
 @Injectable()
 export class PaymentProcessor {
   private readonly logger = new Logger(PaymentProcessor.name);
 
   constructor(
     private readonly prisma: PrismaService,
-    private readonly asaas: AsaasClient,
+    private readonly mercadoPago: ReservationPaymentsService,
     private readonly reservations: ReservationsService,
     private readonly notifications: NotificationsService,
   ) {}
@@ -93,7 +99,12 @@ export class PaymentProcessor {
     }
     try {
       const handled = event.externalPaymentId
-        ? await this.apply(event.eventType, event.externalPaymentId)
+        ? await this.apply(
+            event.eventType,
+            event.externalPaymentId,
+            event.resourceType,
+            event.sellerId ?? undefined,
+          )
         : false;
       await this.prisma.processedWebhookEvent.update({
         where: { id: eventId },
@@ -120,43 +131,52 @@ export class PaymentProcessor {
   private async apply(
     eventType: string,
     externalPaymentId: string,
+    resourceType: PaymentResource,
+    sellerId?: string,
   ): Promise<boolean> {
+    if (resourceType === PaymentResource.PAYMENT) {
+      if (!eventType.startsWith('payment.')) return false;
+      const payment = await this.mercadoPago.getOrder(
+        externalPaymentId,
+        resourceType,
+        sellerId,
+      );
+      if (payment.status === MercadoPagoOrderStatus.REFUNDED)
+        return this.paymentRefunded(externalPaymentId, payment);
+      return isPaid(payment)
+        ? this.paymentReceived(externalPaymentId, payment)
+        : false;
+    }
     switch (eventType) {
-      case AsaasEventType.PAYMENT_RECEIVED:
+      case OrderAction.PROCESSED:
         return this.paymentReceived(externalPaymentId);
-      case AsaasEventType.PAYMENT_REFUNDED:
+      case OrderAction.REFUNDED:
         return this.paymentRefunded(externalPaymentId);
-      case AsaasEventType.PAYMENT_REFUND_DENIED:
-        await this.paymentRefundDenied(externalPaymentId);
-        return true;
       default:
         return false;
     }
   }
 
-  private async paymentReceived(externalPaymentId: string): Promise<boolean> {
-    const payment = await this.asaas.getPayment(externalPaymentId);
-    if (!PAID_STATUSES.includes(payment.status)) {
+  private async paymentReceived(
+    externalPaymentId: string,
+    verified?: MercadoPagoOrder,
+  ): Promise<boolean> {
+    const order =
+      verified ?? (await this.mercadoPago.getOrder(externalPaymentId));
+    if (!isPaid(order)) {
       this.logger.warn(
-        `Evento de recebimento ignorado: pagamento ${externalPaymentId} está ${payment.status} no Asaas.`,
+        `Evento de recebimento ignorado: order ${externalPaymentId} está ${order.status}/${order.statusDetail} no Mercado Pago.`,
       );
       return false;
     }
-    const amountCents = Math.round(payment.value * 100);
-    const pixQrCodeId = payment.pixQrCodeId;
-    const reservation = pixQrCodeId
-      ? await this.prisma.reservation.findUnique({
-          where: { pixQrCodeId },
-          select: { id: true },
-        })
-      : null;
+    const amountCents = toCents(order.totalPaidAmount);
+    const reservation = await this.findReservation(order);
 
     if (!reservation) {
       await this.prisma.payment.upsert({
         where: { externalPaymentId },
         create: {
           externalPaymentId,
-          pixQrCodeId,
           amountCents,
           status: PaymentStatus.ORPHAN,
         },
@@ -169,13 +189,7 @@ export class PaymentProcessor {
     }
 
     const decision = await this.prisma.$transaction((tx) =>
-      this.decide(
-        tx,
-        reservation.id,
-        externalPaymentId,
-        pixQrCodeId,
-        amountCents,
-      ),
+      this.decide(tx, reservation.id, externalPaymentId, amountCents),
     );
     await this.notifications.dispatch(decision.notificationIds);
     if (decision.refund) {
@@ -184,11 +198,30 @@ export class PaymentProcessor {
     return true;
   }
 
+  private async findReservation(
+    order: MercadoPagoOrder,
+  ): Promise<{ id: string } | null> {
+    const byOrder = await this.prisma.reservation.findUnique({
+      where: { paymentOrderId: order.id },
+      select: { id: true },
+    });
+    if (
+      byOrder ||
+      !order.externalReference ||
+      !isUUID(order.externalReference)
+    ) {
+      return byOrder;
+    }
+    return this.prisma.reservation.findUnique({
+      where: { id: order.externalReference },
+      select: { id: true },
+    });
+  }
+
   private async decide(
     tx: Client,
     reservationId: string,
     externalPaymentId: string,
-    pixQrCodeId: string | null,
     amountCents: number,
   ): Promise<Decision> {
     await tx.$queryRaw`
@@ -215,7 +248,6 @@ export class PaymentProcessor {
     );
     const data = {
       reservationId,
-      pixQrCodeId,
       amountCents,
       status: refundReason
         ? PaymentStatus.REFUND_REQUESTED
@@ -321,7 +353,7 @@ export class PaymentProcessor {
 
   private async requestRefund(externalPaymentId: string): Promise<void> {
     try {
-      await this.asaas.refundPayment(externalPaymentId);
+      await this.mercadoPago.refundOrder(externalPaymentId);
     } catch (error) {
       this.logger.error(
         `Falha ao solicitar o estorno do pagamento ${externalPaymentId}: ${errorMessage(error)}`,
@@ -336,7 +368,10 @@ export class PaymentProcessor {
     }
   }
 
-  private async paymentRefunded(externalPaymentId: string): Promise<boolean> {
+  private async paymentRefunded(
+    externalPaymentId: string,
+    verified?: MercadoPagoOrder,
+  ): Promise<boolean> {
     const known = await this.prisma.payment.count({
       where: { externalPaymentId },
     });
@@ -346,10 +381,11 @@ export class PaymentProcessor {
       );
       return true;
     }
-    const asaasPayment = await this.asaas.getPayment(externalPaymentId);
-    if (asaasPayment.status !== AsaasPaymentStatus.REFUNDED) {
+    const order =
+      verified ?? (await this.mercadoPago.getOrder(externalPaymentId));
+    if (order.status !== MercadoPagoOrderStatus.REFUNDED) {
       this.logger.warn(
-        `Evento de estorno ignorado: pagamento ${externalPaymentId} está ${asaasPayment.status} no Asaas.`,
+        `Evento de estorno ignorado: order ${externalPaymentId} está ${order.status} no Mercado Pago.`,
       );
       return false;
     }
@@ -383,17 +419,5 @@ export class PaymentProcessor {
     });
     await this.notifications.dispatch(notificationIds);
     return true;
-  }
-
-  private async paymentRefundDenied(externalPaymentId: string): Promise<void> {
-    const { count } = await this.prisma.payment.updateMany({
-      where: { externalPaymentId, status: PaymentStatus.REFUND_REQUESTED },
-      data: { status: PaymentStatus.REFUND_FAILED },
-    });
-    if (count === 0) {
-      this.logger.warn(
-        `Estorno negado ignorado: pagamento ${externalPaymentId} desconhecido ou sem estorno pendente.`,
-      );
-    }
   }
 }

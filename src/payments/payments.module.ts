@@ -1,15 +1,21 @@
 import { Module } from '@nestjs/common';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { ReservationsModule } from '../reservations/reservations.module';
-import { AsaasWebhookController } from './asaas-webhook.controller';
-import { AsaasModule } from './asaas.module';
+import { MercadoPagoWebhookController } from './mercado-pago-webhook.controller';
+import { MercadoPagoModule } from './mercado-pago.module';
 import { PaymentProcessor } from './payment-processor.service';
 import { PaymentsQueue } from './payments-queue';
 import { PaymentsWorker } from './payments-worker';
+import { PaymentRecoveryService } from './payment-recovery.service';
 
 @Module({
-  imports: [AsaasModule, ReservationsModule, NotificationsModule],
-  controllers: [AsaasWebhookController],
-  providers: [PaymentProcessor, PaymentsQueue, PaymentsWorker],
+  imports: [MercadoPagoModule, ReservationsModule, NotificationsModule],
+  controllers: [MercadoPagoWebhookController],
+  providers: [
+    PaymentProcessor,
+    PaymentsQueue,
+    PaymentsWorker,
+    PaymentRecoveryService,
+  ],
 })
 export class PaymentsModule {}

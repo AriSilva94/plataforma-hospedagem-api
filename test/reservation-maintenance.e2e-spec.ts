@@ -12,7 +12,7 @@ import {
 import { PrismaService } from '../src/infrastructure/prisma/prisma.service';
 import { ReservationsService } from '../src/reservations/reservations.service';
 import { TestAccounts, createE2eApp, publishProperty } from './support/e2e';
-import { FakeAsaasClient } from './support/fake-asaas';
+import { FakeMercadoPagoClient } from './support/fake-mercado-pago';
 
 const MINUTE_IN_MS = 60 * 1000;
 const addDays = (date: string, days: number): string => {
@@ -31,7 +31,7 @@ const OTHER_CHECK_OUT = addDays(BASE, 12);
 describe('Manutenção de reservas (e2e)', () => {
   let app: INestApplication<App>;
   let prisma: PrismaService;
-  let asaas: FakeAsaasClient;
+  let mercadoPago: FakeMercadoPagoClient;
   let service: ReservationsService;
   let accounts: TestAccounts;
   let guestId: string;
@@ -40,7 +40,7 @@ describe('Manutenção de reservas (e2e)', () => {
   const reservationIds: string[] = [];
 
   beforeAll(async () => {
-    ({ app, prisma, asaas } = await createE2eApp());
+    ({ app, prisma, mercadoPago } = await createE2eApp());
     service = app.get(ReservationsService);
     accounts = new TestAccounts(app, 'reservation-maintenance');
     const owner = await accounts.create(['OWNER'], 'Dona de teste');
@@ -56,7 +56,7 @@ describe('Manutenção de reservas (e2e)', () => {
 
   afterEach(async () => {
     jest.restoreAllMocks();
-    asaas.failDeleteIds.clear();
+    mercadoPago.failCancelIds.clear();
     await prisma.reservation.deleteMany({
       where: { id: { in: reservationIds } },
     });
@@ -87,7 +87,7 @@ describe('Manutenção de reservas (e2e)', () => {
         nightlyPriceCents: 15000,
         totalCents: 30000,
         holdExpiresAt: overrides.holdExpiresAt ?? new Date(),
-        pixQrCodeId: `qr-${randomUUID()}`,
+        paymentOrderId: `qr-${randomUUID()}`,
       },
     });
     reservationIds.push(row.id);
@@ -118,7 +118,7 @@ describe('Manutenção de reservas (e2e)', () => {
     const row = await stored(booking.id);
     expect(row.status).toBe(ReservationStatus.EXPIRED);
     expect(row.expiredAt).not.toBeNull();
-    expect(asaas.deleted).toContain(booking.pixQrCodeId);
+    expect(mercadoPago.cancelled).toContain(booking.paymentOrderId);
     expect(await notificationsOf(booking.id)).toEqual([
       { userId: guestId, type: NotificationType.RESERVATION_EXPIRED },
     ]);
@@ -134,14 +134,14 @@ describe('Manutenção de reservas (e2e)', () => {
     expect((await stored(booking.id)).status).toBe(
       ReservationStatus.AWAITING_PAYMENT,
     );
-    expect(asaas.deleted).not.toContain(booking.pixQrCodeId);
+    expect(mercadoPago.cancelled).not.toContain(booking.paymentOrderId);
   });
 
   it('expira mesmo quando apagar o QR falha', async () => {
     const booking = await seed(ReservationStatus.AWAITING_PAYMENT, {
       holdExpiresAt: minutesAgo(6),
     });
-    asaas.failDeleteIds.add(booking.pixQrCodeId ?? '');
+    mercadoPago.failCancelIds.add(booking.paymentOrderId ?? '');
 
     await service.runMaintenance();
 
@@ -164,7 +164,7 @@ describe('Manutenção de reservas (e2e)', () => {
     const booking = await seed(ReservationStatus.AWAITING_PAYMENT, {
       holdExpiresAt: minutesAgo(6),
     });
-    jest.spyOn(asaas, 'deleteStaticPixQr').mockImplementationOnce(async () => {
+    jest.spyOn(mercadoPago, 'cancelOrder').mockImplementationOnce(async () => {
       await prisma.reservation.update({
         where: { id: booking.id },
         data: { status: ReservationStatus.CONFIRMED },

@@ -72,6 +72,13 @@ export class TokenService {
   }
 
   async authenticate(accessToken: string): Promise<AuthenticatedUser> {
+    const { id, roles } = await this.authenticateSession(accessToken);
+    return { id, roles };
+  }
+
+  async authenticateSession(
+    accessToken: string,
+  ): Promise<AuthenticatedUser & { sessionId: string }> {
     const payload = this.verifyAccessToken(accessToken);
     const session = await this.prisma.authSession.findUnique({
       where: { id: payload.sessionId },
@@ -84,7 +91,11 @@ export class TokenService {
       throw new UnauthorizedException('Sessão inválida ou expirada.');
     }
 
-    return { id: session.user.id, roles: session.user.roles };
+    return {
+      id: session.user.id,
+      roles: session.user.roles,
+      sessionId: payload.sessionId,
+    };
   }
 
   async rotateSession(refreshToken: string): Promise<AuthTokens | AccessGrant> {

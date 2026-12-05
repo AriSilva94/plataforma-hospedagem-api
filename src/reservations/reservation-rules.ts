@@ -8,7 +8,7 @@ import {
 } from '../availability/availability-rules';
 import { ReservationStatus } from '../generated/prisma/client';
 
-export const HOLD_MINUTES = 15;
+export const HOLD_MINUTES = 30;
 export const HOLD_GRACE_MINUTES = 5;
 export const MAX_EXPIRED_HOLDS_PER_DAY = 5;
 

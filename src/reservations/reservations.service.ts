@@ -18,13 +18,16 @@ import {
 import {
   GenderIdentity,
   NotificationType,
+  PaymentResource,
   Prisma,
   ReservationActor,
   ReservationStatus,
 } from '../generated/prisma/client';
 import { PrismaService } from '../infrastructure/prisma/prisma.service';
 import { MediaService } from '../media/media.service';
-import { AsaasClient, StaticPixQr } from '../payments/asaas.client';
+import { PixOrder } from '../payments/mercado-pago.client';
+import { ReservationPaymentsService } from '../payments/reservation-payments.service';
+import { OwnerPaymentsService } from '../owner-payments/owner-payments.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { listedRoomWhere } from '../properties/public-listing';
 import {
@@ -53,10 +56,17 @@ import {
 } from './reservation-rules';
 
 type Client = Prisma.TransactionClient;
-type Guest = { id: string; genderIdentity: GenderIdentity | null };
+
+const PAYMENT_ACCOUNT_DISCONNECTED_REASON =
+  'O proprietário desconectou a conta de recebimento.';
+type Guest = {
+  id: string;
+  genderIdentity: GenderIdentity | null;
+  email: string;
+  firstName: string;
+};
 
 const MAX_INT = 2147483647;
-const QR_DESCRIPTION_MAX_LENGTH = 37;
 const MAINTENANCE_BATCH_SIZE = 100;
 const RESERVATION_LIST_LIMIT = 200;
 
@@ -88,8 +98,9 @@ export class ReservationsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly mediaService: MediaService,
-    private readonly asaas: AsaasClient,
+    private readonly mercadoPago: ReservationPaymentsService,
     private readonly notifications: NotificationsService,
+    private readonly ownerPayments: OwnerPaymentsService,
   ) {}
 
   async runMaintenance(now: Date = new Date()) {
@@ -135,7 +146,7 @@ export class ReservationsService {
       take: MAINTENANCE_BATCH_SIZE,
       select: {
         id: true,
-        pixQrCodeId: true,
+        paymentOrderId: true,
         guestProfile: { select: { userId: true } },
       },
     });
@@ -157,13 +168,13 @@ export class ReservationsService {
   private async expire(
     reservation: {
       id: string;
-      pixQrCodeId: string | null;
+      paymentOrderId: string | null;
       guestProfile: { userId: string };
     },
     now: Date,
   ): Promise<boolean> {
-    if (reservation.pixQrCodeId) {
-      await this.deleteQrQuietly(reservation.id, reservation.pixQrCodeId);
+    if (reservation.paymentOrderId) {
+      await this.cancelOrderQuietly(reservation.id, reservation.paymentOrderId);
     }
     const notificationIds = await this.prisma.$transaction(async (tx) => {
       const { count } = await tx.reservation.updateMany({
@@ -203,7 +214,12 @@ export class ReservationsService {
     }
     const guest = await this.assertGuestCanReserve(userId);
 
-    let reservation: { id: string; totalCents: number; roomTitle: string };
+    let reservation: {
+      id: string;
+      totalCents: number;
+      roomTitle: string;
+      connectionId: string;
+    };
     try {
       reservation = await this.prisma.$transaction((transaction) =>
         this.hold(transaction, userId, guest, dto),
@@ -215,24 +231,25 @@ export class ReservationsService {
       throw error;
     }
 
-    let qr: StaticPixQr | undefined;
+    let order: PixOrder | undefined;
     let row: ReservationRow;
     try {
-      qr = await this.asaas.createStaticPixQr({
-        reservationId: reservation.id,
-        amountCents: reservation.totalCents,
-        description:
-          `Reserva ${reservation.roomTitle} ${dto.checkIn} a ${dto.checkOut}`.slice(
-            0,
-            QR_DESCRIPTION_MAX_LENGTH,
-          ),
-      });
+      order = await this.mercadoPago.createPix(
+        {
+          reservationId: reservation.id,
+          amountCents: reservation.totalCents,
+          description: `Reserva ${reservation.roomTitle} ${dto.checkIn} a ${dto.checkOut}`,
+          payerEmail: guest.email,
+          payerFirstName: guest.firstName,
+        },
+        reservation.connectionId,
+      );
       row = await this.prisma.reservation.update({
         where: { id: reservation.id },
         data: {
-          pixQrCodeId: qr.id,
-          pixPayload: qr.payload,
-          pixEncodedImage: qr.encodedImage,
+          paymentOrderId: order.id,
+          pixPayload: order.qrCode,
+          pixEncodedImage: order.qrCodeBase64,
         },
         select: reservationSelect,
       });
@@ -240,8 +257,8 @@ export class ReservationsService {
       this.logger.error(
         `Falha ao gerar o PIX da reserva ${reservation.id}: ${errorMessage(error)}`,
       );
-      if (qr) {
-        await this.deleteQrQuietly(reservation.id, qr.id);
+      if (order) {
+        await this.cancelOrderQuietly(reservation.id, order.id);
       }
       await this.prisma.reservation.update({
         where: { id: reservation.id },
@@ -259,12 +276,12 @@ export class ReservationsService {
     return toReservationResponse(this.mediaService, row, userId);
   }
 
-  private async deleteQrQuietly(reservationId: string, qrId: string) {
+  private async cancelOrderQuietly(reservationId: string, orderId: string) {
     try {
-      await this.asaas.deleteStaticPixQr(qrId);
+      await this.mercadoPago.cancelOrder(orderId, reservationId);
     } catch (error) {
       this.logger.error(
-        `Falha ao apagar o QR PIX da reserva ${reservationId}: ${errorMessage(error)}`,
+        `Falha ao cancelar o PIX da reserva ${reservationId}: ${errorMessage(error)}`,
       );
     }
   }
@@ -319,7 +336,7 @@ export class ReservationsService {
       where: { id, guestProfile: { userId } },
       select: {
         status: true,
-        pixQrCodeId: true,
+        paymentOrderId: true,
         room: {
           select: {
             property: {
@@ -337,8 +354,8 @@ export class ReservationsService {
     }
     const awaitingPayment =
       reservation.status === ReservationStatus.AWAITING_PAYMENT;
-    if (awaitingPayment && reservation.pixQrCodeId) {
-      await this.deleteQrQuietly(id, reservation.pixQrCodeId);
+    if (awaitingPayment && reservation.paymentOrderId) {
+      await this.cancelOrderQuietly(id, reservation.paymentOrderId);
     }
     await this.cancel({
       id,
@@ -371,6 +388,42 @@ export class ReservationsService {
       notifyUserId: reservation.guestProfile.userId,
     });
     return this.get(userId, id);
+  }
+
+  async disconnectPaymentAccount(userId: string): Promise<void> {
+    const connectionId = await this.ownerPayments.disconnect(userId);
+    const pending = await this.prisma.reservation.findMany({
+      where: {
+        paymentConnectionId: connectionId,
+        status: ReservationStatus.AWAITING_PAYMENT,
+      },
+      select: {
+        id: true,
+        paymentOrderId: true,
+        guestProfile: { select: { userId: true } },
+      },
+    });
+    for (const reservation of pending) {
+      try {
+        if (reservation.paymentOrderId) {
+          await this.cancelOrderQuietly(
+            reservation.id,
+            reservation.paymentOrderId,
+          );
+        }
+        await this.cancel({
+          id: reservation.id,
+          expectedStatus: ReservationStatus.AWAITING_PAYMENT,
+          cancelledBy: ReservationActor.OWNER,
+          reason: PAYMENT_ACCOUNT_DISCONNECTED_REASON,
+          notifyUserId: reservation.guestProfile.userId,
+        });
+      } catch (error) {
+        this.logger.error(
+          `Falha ao cancelar a reserva ${reservation.id} após desconectar a conta de recebimento: ${errorMessage(error)}`,
+        );
+      }
+    }
   }
 
   private async cancel(input: {
@@ -473,6 +526,8 @@ export class ReservationsService {
     const user = await this.prisma.user.findUniqueOrThrow({
       where: { id: userId },
       select: {
+        email: true,
+        name: true,
         emailVerifiedAt: true,
         guestProfile: { select: { id: true, genderIdentity: true } },
         ...listingPersonalDataSelect,
@@ -491,7 +546,11 @@ export class ReservationsService {
         'Preencha telefone, data de nascimento, cidade e estado no seu perfil para reservar.',
       );
     }
-    return user.guestProfile;
+    return {
+      ...user.guestProfile,
+      email: user.email,
+      firstName: user.name.trim().split(/\s+/)[0],
+    };
   }
 
   private async hold(
@@ -530,6 +589,10 @@ export class ReservationsService {
         'Você não pode reservar um quarto do seu próprio imóvel.',
       );
     }
+    const connection = await this.ownerPayments.getConnectionForOwner(
+      room.property.ownerProfile.userId,
+      transaction,
+    );
     if (!guest.genderIdentity) {
       throw new ForbiddenException(
         'Informe seu público no perfil de hóspede para reservar.',
@@ -608,9 +671,16 @@ export class ReservationsService {
         nightlyPriceCents: room.priceCents,
         totalCents,
         holdExpiresAt: holdExpiresAt(now),
+        paymentResource: PaymentResource.PAYMENT,
+        paymentConnectionId: connection.id,
       },
       select: { id: true },
     });
-    return { id: created.id, totalCents, roomTitle: room.title };
+    return {
+      id: created.id,
+      totalCents,
+      roomTitle: room.title,
+      connectionId: connection.id,
+    };
   }
 }
