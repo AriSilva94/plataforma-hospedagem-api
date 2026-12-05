@@ -134,6 +134,7 @@ export class ReservationPaymentsService {
       statusDetail: payment.statusDetail,
       externalReference: payment.externalReference,
       totalPaidAmount: (payment.amountCents / 100).toFixed(2),
+      netReceivedCents: payment.netReceivedCents,
     };
   }
 

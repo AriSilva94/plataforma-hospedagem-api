@@ -37,6 +37,7 @@ export interface MercadoPagoOrder {
   statusDetail: string;
   externalReference: string | null;
   totalPaidAmount: string | null;
+  netReceivedCents?: number | null;
 }
 
 export interface WebhookSignatureInput {

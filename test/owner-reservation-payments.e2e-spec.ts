@@ -315,6 +315,40 @@ describe('Reserva com recebimento do proprietário (e2e)', () => {
     expect(next.sellerId).not.toBe(pending.sellerId);
   });
 
+  it('mostra ao proprietário o valor líquido recebido do Mercado Pago após a confirmação', async () => {
+    const booking = await reserve();
+    const pending = await request(app.getHttpServer())
+      .get('/owner/reservations')
+      .set('Cookie', owner.cookie)
+      .expect(200);
+    const listed = (
+      pending.body as { items: { id: string; netReceivedCents: unknown }[] }
+    ).items.find(({ id }) => id === booking.id);
+    expect(listed?.netReceivedCents).toBeNull();
+    const netReceivedCents = booking.totalCents - 149;
+    changePayment(booking, {
+      status: 'approved',
+      statusDetail: 'accredited',
+      netReceivedCents,
+    });
+    const { event } = await notify(booking, 'payment.updated');
+    await processor.handleEvent(event.id);
+    expect(
+      await prisma.payment.findUniqueOrThrow({
+        where: { externalPaymentId: booking.paymentOrderId },
+      }),
+    ).toMatchObject({ status: PaymentStatus.RECEIVED, netReceivedCents });
+    const confirmed = await request(app.getHttpServer())
+      .get('/owner/reservations')
+      .set('Cookie', owner.cookie)
+      .expect(200);
+    expect(
+      (
+        confirmed.body as { items: { id: string; netReceivedCents: unknown }[] }
+      ).items.find(({ id }) => id === booking.id),
+    ).toMatchObject({ netReceivedCents, totalCents: booking.totalCents });
+  });
+
   it('cria cobranças de proprietários diferentes exclusivamente com o token do recebedor', async () => {
     const first = await reserve();
     const secondOwner = await accounts.create(['OWNER']);
